@@ -1,10 +1,11 @@
 //! Tests for the portable API and the APT process boundary.
 #![cfg(feature = "cli")]
-use neotales_ospm_apt_cli::{Apt, PackageError};
-use neotales_ospm_core::{
-    Install, InstallFile, List, PackageName, Pin, QueryOptions, Remove, Search, Update,
-    UpdateSources,
-};
+use neotales_ospm_apt_cli::Apt;
+#[cfg(unix)]
+use neotales_ospm_apt_cli::PackageError;
+#[cfg(unix)]
+use neotales_ospm_core::{Install, InstallFile, Pin, Remove, Update, UpdateSources};
+use neotales_ospm_core::{List, PackageName, QueryOptions, Search};
 
 #[test]
 fn package_names_reject_options_and_shell_syntax() {
@@ -33,6 +34,21 @@ fn captured_output_is_available_to_callers() {
 }
 
 #[cfg(unix)]
+fn retry_etxtbsy<T>(mut op: impl FnMut() -> Result<T, PackageError>) -> T {
+    // Overlay filesystems may briefly report ETXTBSY after creating a script.
+    for attempt in 0..20 {
+        match op() {
+            Ok(value) => return value,
+            Err(PackageError::Io(error)) if error.raw_os_error() == Some(26) && attempt < 19 => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(error) => panic!("operation failed: {error}"),
+        }
+    }
+    unreachable!("retry loop returns or panics")
+}
+
+#[cfg(unix)]
 #[test]
 fn portable_operations_pass_arguments_and_report_errors() {
     use std::fs;
@@ -53,16 +69,7 @@ fn portable_operations_pass_arguments_and_report_errors() {
     fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
     let apt = Apt::with_executable(&script);
     let package = PackageName::new("libc6:amd64").unwrap();
-    // Overlay filesystems may briefly report ETXTBSY after creating a script.
-    for attempt in 0..20 {
-        match apt.install(&package) {
-            Ok(()) => break,
-            Err(PackageError::Io(error)) if error.raw_os_error() == Some(26) && attempt < 19 => {
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
-            Err(error) => panic!("install failed: {error}"),
-        }
-    }
+    retry_etxtbsy(|| apt.install(&package));
     assert_eq!(
         fs::read_to_string(dir.join("apt-get.args")).unwrap(),
         "install\n--\nlibc6:amd64\n"
@@ -112,7 +119,7 @@ esac
     fs::set_permissions(&tool, fs::Permissions::from_mode(0o700)).unwrap();
     let manager = Apt::with_executable(&tool).with_tools(&tool, &tool, &tool);
     let package = PackageName::new("curl:amd64").unwrap();
-    manager.update(&package).unwrap();
+    retry_etxtbsy(|| manager.update(&package));
     assert_eq!(
         fs::read_to_string(dir.join("tool.args")).unwrap(),
         "install\n--only-upgrade\n--\ncurl:amd64\n"
@@ -137,7 +144,10 @@ esac
     manager.install_file(&file).unwrap();
     assert_eq!(
         fs::read_to_string(dir.join("tool.args")).unwrap(),
-        format!("install\n--\n{}\n", file.display())
+        format!(
+            "install\n--\n{}\n",
+            fs::canonicalize(&file).unwrap().display()
+        )
     );
     let defaults = QueryOptions::default();
     let installed = manager.list("", &defaults).unwrap();
