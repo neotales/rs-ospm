@@ -682,9 +682,9 @@ fn prepare_script(
     #[cfg(not(unix))]
     {
         let _ = (file, options, script, scan);
-        return Err(InstallError::Invalid(
+        Err(InstallError::Invalid(
             "archive scripts are not supported on this platform",
-        ));
+        ))
     }
     #[cfg(unix)]
     {
