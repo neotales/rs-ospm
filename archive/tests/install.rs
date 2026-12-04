@@ -7,6 +7,14 @@ use neotales_ospm_archive::{
 };
 use sha2::{Digest, Sha256};
 
+fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hex = String::with_capacity(64);
+    for byte in Sha256::digest(bytes) {
+        let _ = std::fmt::Write::write_fmt(&mut hex, format_args!("{byte:02x}"));
+    }
+    hex
+}
+
 fn tar_bytes(entries: &[(&str, &[u8])]) -> Vec<u8> {
     let mut builder = tar::Builder::new(Vec::new());
     for (name, bytes) in entries {
@@ -213,7 +221,7 @@ fn verifies_checksum_before_installing() {
         Err(InstallError::ChecksumMismatch)
     ));
     assert!(!dir.path().join("tool").exists());
-    opts.sha256 = format!("{:x}", Sha256::digest(&tar));
+    opts.sha256 = sha256_hex(&tar);
     assert_eq!(
         std::fs::read(install_reader(Cursor::new(&tar), &opts).unwrap()).unwrap(),
         b"binary"
@@ -287,7 +295,7 @@ fn scan_limit_counts_skipped_compressed_members() {
     let archive = gz.finish().unwrap();
     let dir = tempfile::tempdir().unwrap();
     let mut opts = options(dir.path(), Format::TarGz);
-    opts.sha256 = format!("{:x}", Sha256::digest(&archive));
+    opts.sha256 = sha256_hex(&archive);
     opts.max_scan_bytes = 4096;
     let result = install_reader(Cursor::new(&archive), &opts);
     assert!(
@@ -324,7 +332,7 @@ fn rejects_oversized_gnu_metadata_in_compressed_archive() {
     let archive = gzip(&tar_with_gnu_longname(&long_name));
     let dir = tempfile::tempdir().unwrap();
     let mut opts = options(dir.path(), Format::TarGz);
-    opts.sha256 = format!("{:x}", Sha256::digest(&archive));
+    opts.sha256 = sha256_hex(&archive);
     let result = install_reader(Cursor::new(&archive), &opts);
     assert!(
         matches!(result, Err(InstallError::Invalid(_))),
@@ -505,7 +513,7 @@ fn archive_scripts_are_rejected_before_install() {
     let archive = tar_bytes(&[("bin/tool", b"binary"), ("scripts/install", b"script")]);
     let dir = tempfile::tempdir().unwrap();
     let mut opts = options(dir.path(), Format::Tar);
-    opts.sha256 = format!("{:x}", Sha256::digest(&archive));
+    opts.sha256 = sha256_hex(&archive);
     opts.archive_script = Some(ArchiveScript::new(Selector::Glob("scripts/install".into())));
     assert!(matches!(
         install_reader(Cursor::new(&archive), &opts),
@@ -524,7 +532,7 @@ mod archive_script {
     use super::*;
 
     fn digest(bytes: &[u8]) -> String {
-        format!("{:x}", Sha256::digest(bytes))
+        sha256_hex(bytes)
     }
 
     fn tar_with_script(script: &str) -> Vec<u8> {

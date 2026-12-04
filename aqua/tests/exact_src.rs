@@ -60,7 +60,13 @@ packages:
     }
 
     let archive = tar_fixture(&[("bin/tool.exe", b"WINDOWS"), ("bin/tool", b"UNIX")]);
-    plan.install.sha256 = format!("{:x}", Sha256::digest(&archive));
+    plan.install.sha256 = {
+        let mut hex = String::with_capacity(64);
+        for byte in Sha256::digest(&archive) {
+            let _ = std::fmt::Write::write_fmt(&mut hex, format_args!("{byte:02x}"));
+        }
+        hex
+    };
     let installed = install_reader(Cursor::new(archive), &plan.install).unwrap();
     assert_eq!(installed.parent(), Some(out.as_path()));
 

@@ -533,7 +533,15 @@ pub fn install_reader(
         hasher.update(&buffer[..count]);
         archive.write_all(&buffer[..count])?;
     }
-    if format!("{:x}", hasher.finalize()) != expected {
+    let actual: String =
+        hasher
+            .finalize()
+            .iter()
+            .fold(String::with_capacity(64), |mut hex, byte| {
+                let _ = std::fmt::Write::write_fmt(&mut hex, format_args!("{byte:02x}"));
+                hex
+            });
+    if actual != expected {
         return Err(InstallError::ChecksumMismatch);
     }
     archive.rewind()?;
