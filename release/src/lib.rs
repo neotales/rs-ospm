@@ -14,6 +14,48 @@ pub struct Asset {
     pub url: String,
 }
 
+/// Linux C-library ABI classification used to distinguish glibc and musl hosts.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LinuxLibc {
+    /// GNU C Library (`glibc`).
+    Glibc,
+    /// musl libc (Alpine / static-friendly Linux).
+    Musl,
+    /// Non-Linux host or undetermined Linux libc.
+    Unknown,
+}
+
+impl LinuxLibc {
+    /// Canonical Rust/target-triple suffix (`"gnu"` or `"musl"`), if known.
+    #[must_use]
+    pub const fn env_suffix(self) -> Option<&'static str> {
+        match self {
+            Self::Glibc => Some("gnu"),
+            Self::Musl => Some("musl"),
+            Self::Unknown => None,
+        }
+    }
+}
+
+/// Inspects dynamic linker paths to determine whether a Linux host runs musl or glibc.
+#[must_use]
+pub fn detect_linux_libc_from_paths(paths: &[&str]) -> LinuxLibc {
+    let mut saw_glibc = false;
+    for path in paths {
+        if path.contains("ld-musl-") {
+            return LinuxLibc::Musl;
+        }
+        if path.contains("ld-linux") || path.contains("ld64.so") {
+            saw_glibc = true;
+        }
+    }
+    if saw_glibc {
+        LinuxLibc::Glibc
+    } else {
+        LinuxLibc::Unknown
+    }
+}
+
 /// Platform values used for selection and templates.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Target {
@@ -28,6 +70,52 @@ impl Target {
         Self {
             os: std::env::consts::OS.into(),
             arch: std::env::consts::ARCH.into(),
+        }
+    }
+
+    /// Probes the runtime Linux libc ABI (`musl` vs `glibc`), returning [`LinuxLibc::Unknown`] off Linux.
+    #[must_use]
+    pub fn host_libc(&self) -> LinuxLibc {
+        if self.os != "linux" {
+            return LinuxLibc::Unknown;
+        }
+        if cfg!(target_env = "musl") {
+            return LinuxLibc::Musl;
+        }
+        let candidates = [
+            "/lib/ld-musl-x86_64.so.1",
+            "/lib/ld-musl-aarch64.so.1",
+            "/lib64/ld-linux-x86-64.so.2",
+            "/lib/ld-linux-aarch64.so.1",
+            "/lib/x86_64-linux-gnu/libc.so.6",
+        ];
+        let existing: Vec<&str> = candidates
+            .iter()
+            .copied()
+            .filter(|p| std::path::Path::new(p).exists())
+            .collect();
+        let detected = detect_linux_libc_from_paths(&existing);
+        if detected != LinuxLibc::Unknown {
+            return detected;
+        }
+        if cfg!(target_env = "gnu") {
+            LinuxLibc::Glibc
+        } else {
+            LinuxLibc::Unknown
+        }
+    }
+
+    /// Returns a best-effort Rust/LLVM target triple hint for this target.
+    #[must_use]
+    pub fn target_triple_hint(&self) -> String {
+        match self.os.as_str() {
+            "linux" => {
+                let env = self.host_libc().env_suffix().unwrap_or("gnu");
+                format!("{}-unknown-linux-{env}", self.arch)
+            }
+            "macos" => format!("{}-apple-darwin", self.arch),
+            "windows" => format!("{}-pc-windows-msvc", self.arch),
+            other => format!("{}-unknown-{other}", self.arch),
         }
     }
 }
@@ -166,5 +254,37 @@ pub fn select_asset<'a>(
         [] => Err(SelectionError::NoMatch),
         [asset] => Ok(asset),
         _ => Err(SelectionError::Ambiguous),
+    }
+}
+
+#[cfg(test)]
+mod libc_tests {
+    use super::*;
+
+    #[test]
+    fn detects_musl_and_glibc_from_loader_paths() {
+        assert_eq!(
+            detect_linux_libc_from_paths(&["/lib/ld-musl-x86_64.so.1"]),
+            LinuxLibc::Musl
+        );
+        assert_eq!(
+            detect_linux_libc_from_paths(&["/lib64/ld-linux-x86-64.so.2"]),
+            LinuxLibc::Glibc
+        );
+        assert_eq!(detect_linux_libc_from_paths(&[]), LinuxLibc::Unknown);
+    }
+
+    #[test]
+    fn target_triple_hint_formats_standard_platforms() {
+        let mac = Target {
+            os: "macos".into(),
+            arch: "aarch64".into(),
+        };
+        assert_eq!(mac.target_triple_hint(), "aarch64-apple-darwin");
+        let win = Target {
+            os: "windows".into(),
+            arch: "x86_64".into(),
+        };
+        assert_eq!(win.target_triple_hint(), "x86_64-pc-windows-msvc");
     }
 }
