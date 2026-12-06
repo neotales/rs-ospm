@@ -1,0 +1,20 @@
+[package]
+name = "neotales-ospm-win-installer"
+description = "Verified Windows installer runner and portable unpacker for MSI, MSIX, AppX, NSIS, Inno Setup, Squirrel, and WiX Burn"
+version = "0.0.0-alpha.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT"
+authors = ["x0craft"]
+repository = "https://github.com/neotales/rs-ospm"
+readme = "README.md"
+categories = ["os"]
+
+[dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
+sha2 = "0.11"
+tempfile = "3"
+zip = { version = "9.5.0", default-features = false, features = ["deflate"] }
+
+[lints]
+workspace = true

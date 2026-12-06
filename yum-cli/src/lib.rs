@@ -132,7 +132,7 @@ impl Install for Yum {
     type Error = YumError;
 
     fn install(&self, package: &PackageName) -> Result<(), Self::Error> {
-        self.run_mutating(&["install", "--", package.as_str()])
+        self.run_mutating(&["install", package.as_str()])
     }
 }
 
@@ -140,7 +140,7 @@ impl Remove for Yum {
     type Error = YumError;
 
     fn remove(&self, package: &PackageName) -> Result<(), Self::Error> {
-        self.run_mutating(&["remove", "--", package.as_str()])
+        self.run_mutating(&["remove", package.as_str()])
     }
 }
 
@@ -148,7 +148,7 @@ impl Update for Yum {
     type Error = YumError;
 
     fn update(&self, package: &PackageName) -> Result<(), Self::Error> {
-        self.run_mutating(&["update", "--", package.as_str()])
+        self.run_mutating(&["update", package.as_str()])
     }
 }
 
@@ -177,7 +177,7 @@ impl InstallFile for Yum {
         if self.assume_yes {
             cmd.arg("-y");
         }
-        cmd.arg("--").arg(abs);
+        cmd.arg(abs);
         check(
             cmd.stdin(Stdio::inherit())
                 .stdout(Stdio::inherit())
@@ -195,15 +195,25 @@ impl List for Yum {
         validate_query(query, true)?;
         let mut args = vec!["list", "installed"];
         if !query.is_empty() {
-            args.push("--");
             args.push(query);
         }
-        let stdout = self.text_output(&args)?;
+        let stdout = match self.text_output(&args) {
+            Ok(out) => out,
+            Err(YumError::CommandFailed { stderr, .. })
+                if String::from_utf8_lossy(&stderr)
+                    .to_ascii_lowercase()
+                    .contains("no matching") =>
+            {
+                return Ok(Vec::new());
+            }
+            Err(e) => return Err(e),
+        };
         Ok(parse_whitespace_table(
             &stdout,
             query,
             options.version.as_deref(),
-            &["Installed Packages", "Loaded plugins"],
+            true,
+            &["Installed Packages", "Installed packages", "Loaded plugins"],
         ))
     }
 }
@@ -225,12 +235,13 @@ impl Search for Yum {
     fn search(&self, query: &str, options: &QueryOptions) -> Result<Vec<Package>, Self::Error> {
         reject_extra(options)?;
         validate_query(query, false)?;
-        let stdout = self.text_output(&["search", "--", query])?;
+        let stdout = self.text_output(&["search", query])?;
         Ok(parse_whitespace_table(
             &stdout,
             query,
             options.version.as_deref(),
-            &["===", "Loaded plugins"],
+            false,
+            &["===", "Loaded plugins", "Matched"],
         ))
     }
 }
@@ -265,6 +276,7 @@ fn parse_whitespace_table(
     stdout: &str,
     query: &str,
     wanted_ver: Option<&str>,
+    has_version_col: bool,
     skip_prefixes: &[&str],
 ) -> Vec<Package> {
     let q_lower = query.trim().to_ascii_lowercase();
@@ -283,7 +295,11 @@ fn parse_whitespace_table(
         let Some(name) = cols.next() else {
             continue;
         };
-        let version = cols.next().unwrap_or("").to_owned();
+        let version = if has_version_col {
+            cols.next().unwrap_or("").to_owned()
+        } else {
+            String::new()
+        };
         if !q_lower.is_empty() && !name.to_ascii_lowercase().contains(&q_lower) {
             continue;
         }

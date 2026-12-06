@@ -1,0 +1,17 @@
+[package]
+name = "neotales-ospm-jbang-cli"
+description = "Explicit process backend for JVM CLI apps via JBang"
+version = "0.0.0-alpha.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT"
+authors = ["x0craft"]
+repository = "https://github.com/neotales/rs-ospm"
+readme = "README.md"
+categories = ["os"]
+
+[dependencies]
+neotales-ospm-core = { path = "../core", version = "0.0.0-alpha.0" }
+
+[lints]
+workspace = true

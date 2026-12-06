@@ -1,0 +1,1183 @@
+//! Checksum-verified Windows installer runner and portable payload extractor.
+#![doc = include_str!("../README.md")]
+#![forbid(unsafe_code)]
+
+use std::collections::BTreeMap;
+use std::error::Error as StdError;
+use std::fmt;
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::time::Duration;
+
+use reqwest::StatusCode;
+use reqwest::blocking::Client;
+use reqwest::redirect::Policy;
+use sha2::{Digest, Sha256};
+use tempfile::TempDir;
+use zip::ZipArchive;
+
+/// Default maximum compressed installer download size (512 MiB).
+pub const DEFAULT_DOWNLOAD_LIMIT: u64 = 512 * 1024 * 1024;
+/// Default maximum total decompressed ZIP extraction size for portable MSIX/Squirrel (1 GiB).
+pub const DEFAULT_EXTRACT_LIMIT: u64 = 1024 * 1024 * 1024;
+const MAX_REDIRECTS: usize = 10;
+
+/// Supported Windows installer package and bootstrapper formats.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum InstallerKind {
+    /// Windows Installer database (`.msi`).
+    Msi,
+    /// MSIX package or bundle (`.msix`, `.msixbundle`).
+    Msix,
+    /// AppX package or bundle (`.appx`, `.appxbundle`).
+    Appx,
+    /// Nullsoft Scriptable Install System (`.exe`).
+    Nsis,
+    /// Inno Setup installer (`.exe`).
+    InnoSetup,
+    /// Squirrel.Windows installer or `.nupkg` package.
+    Squirrel,
+    /// WiX Toolset Burn bootstrapper bundle (`.exe`).
+    WixBurn,
+    /// Generic executable installer with explicit caller silent arguments.
+    CustomExe,
+}
+
+/// Detects unambiguous installer formats by file extension.
+///
+/// `.exe` installers are intentionally ambiguous between NSIS, Inno Setup, Squirrel, and
+/// WiX Burn, so callers must specify the [`InstallerKind`] explicitly for `.exe` files.
+pub fn detect_kind_from_path(path: &Path) -> Option<InstallerKind> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    match ext.as_str() {
+        "msi" => Some(InstallerKind::Msi),
+        "msix" | "msixbundle" => Some(InstallerKind::Msix),
+        "appx" | "appxbundle" => Some(InstallerKind::Appx),
+        "nupkg" => Some(InstallerKind::Squirrel),
+        _ => None,
+    }
+}
+
+/// Desired installation privilege/user scope.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum InstallScope {
+    /// Let the installer decide its authored default scope.
+    #[default]
+    Default,
+    /// Per-user installation (no elevation where supported).
+    User,
+    /// Machine-wide / administrative scope.
+    Machine,
+}
+
+/// Configuration required when running in [`InstallMode::Portable`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PortableConfig {
+    /// Destination directory where portable files should be unpacked or installed.
+    pub target_dir: PathBuf,
+    /// Permits direct OPC/NuGet ZIP extraction for `.msix`, `.appx`, or Squirrel `.nupkg`.
+    pub allow_archive_extraction: bool,
+    /// Retains a copy of the downloaded installer inside `target_dir` when unpacking fails/not needed.
+    pub keep_installer_copy: bool,
+    /// Optional explicit external unpacker executable (e.g. `lessmsi`, custom helper).
+    pub external_unpacker: Option<PathBuf>,
+    /// Extra arguments appended when running the installer/unpacker.
+    pub extra_args: Vec<String>,
+}
+
+impl PortableConfig {
+    /// Creates a [`PortableConfig`] targeting `target_dir` with safe defaults.
+    pub fn new(target_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            target_dir: target_dir.into(),
+            allow_archive_extraction: true,
+            keep_installer_copy: false,
+            external_unpacker: None,
+            extra_args: Vec::new(),
+        }
+    }
+}
+
+/// Standard system/user install vs isolated portable installation/extraction.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub enum InstallMode {
+    /// Normal silent install using the installer's native database/registration flow.
+    #[default]
+    Standard,
+    /// Isolated portable install (e.g. MSI `/a` administrative install, Inno `/DIR`, OPC ZIP extract).
+    Portable(PortableConfig),
+}
+
+/// Request parameters controlling silent install, target directories, exit codes, and tooling.
+#[derive(Clone, Debug)]
+pub struct InstallRequest {
+    /// Format of the installer artifact.
+    pub kind: InstallerKind,
+    /// Standard vs portable mode.
+    pub mode: InstallMode,
+    /// User vs machine installation scope.
+    pub scope: InstallScope,
+    /// Custom installation directory override (when supported by `kind`).
+    pub target_dir: Option<PathBuf>,
+    /// MSI / WiX Burn property name for [`Self::target_dir`] (defaults to `TARGETDIR` / `InstallFolder`).
+    pub target_dir_property: Option<String>,
+    /// Optional log output path.
+    pub log_file: Option<PathBuf>,
+    /// Additional installer `PROPERTY=VALUE` definitions (MSI / WiX Burn).
+    pub properties: BTreeMap<String, String>,
+    /// Silent arguments for [`InstallerKind::CustomExe`] (or overrides).
+    pub silent_args: Vec<String>,
+    /// Caller-supplied exit codes treated as [`ExitOutcome::Success`].
+    pub extra_success_codes: Vec<i32>,
+    /// Caller-supplied exit codes treated as [`ExitOutcome::RebootRequired`].
+    pub extra_reboot_codes: Vec<i32>,
+    /// Passes `-AllowUnsigned` to `Add-AppxPackage` for MSIX/AppX when true.
+    pub allow_unsigned_appx: bool,
+    /// Explicit override path for `msiexec` (used in tests or custom hosts).
+    pub msiexec_executable: Option<PathBuf>,
+    /// Explicit override path for PowerShell (`pwsh` / `powershell`).
+    pub powershell_executable: Option<PathBuf>,
+    /// Maximum compressed installer download bytes.
+    pub max_download_bytes: u64,
+    /// Maximum extracted ZIP payload bytes in portable mode.
+    pub max_extract_bytes: u64,
+}
+
+impl InstallRequest {
+    /// Creates an [`InstallRequest`] with safe defaults for `kind`.
+    pub fn new(kind: InstallerKind) -> Self {
+        Self {
+            kind,
+            mode: InstallMode::Standard,
+            scope: InstallScope::Default,
+            target_dir: None,
+            target_dir_property: None,
+            log_file: None,
+            properties: BTreeMap::new(),
+            silent_args: Vec::new(),
+            extra_success_codes: Vec::new(),
+            extra_reboot_codes: Vec::new(),
+            allow_unsigned_appx: false,
+            msiexec_executable: None,
+            powershell_executable: None,
+            max_download_bytes: DEFAULT_DOWNLOAD_LIMIT,
+            max_extract_bytes: DEFAULT_EXTRACT_LIMIT,
+        }
+    }
+
+    /// Sets [`InstallMode`].
+    pub fn with_mode(mut self, mode: InstallMode) -> Self {
+        self.mode = mode;
+        self
+    }
+
+    /// Sets [`InstallScope`].
+    pub fn with_scope(mut self, scope: InstallScope) -> Self {
+        self.scope = scope;
+        self
+    }
+
+    /// Sets [`Self::target_dir`].
+    pub fn with_target_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.target_dir = Some(dir.into());
+        self
+    }
+
+    /// Sets [`Self::target_dir_property`].
+    pub fn with_target_dir_property(mut self, prop: impl Into<String>) -> Self {
+        self.target_dir_property = Some(prop.into());
+        self
+    }
+
+    /// Sets an installer log path.
+    pub fn with_log_file(mut self, log: impl Into<PathBuf>) -> Self {
+        self.log_file = Some(log.into());
+        self
+    }
+
+    /// Adds a `PROPERTY=VALUE` entry (for MSI or WiX Burn).
+    pub fn with_property(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.properties.insert(key.into(), value.into());
+        self
+    }
+}
+
+/// Successful installer exit classification.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ExitOutcome {
+    /// Completed cleanly (`0`).
+    Success,
+    /// Succeeded, but a reboot is pending (`3010` or Inno `8`).
+    RebootRequired,
+    /// Succeeded and the installer initiated a system restart (`1641`).
+    RebootInitiated,
+}
+
+/// Detailed result returned after running or extracting a Windows installer.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct InstallOutcome {
+    /// Installer format that ran.
+    pub kind: InstallerKind,
+    /// Whether portable installation/extraction mode was used.
+    pub mode_portable: bool,
+    /// Raw process exit code (`0` for direct ZIP extraction).
+    pub exit_code: i32,
+    /// Interpreted success classification.
+    pub exit_outcome: ExitOutcome,
+    /// Target installation/extraction directory when set.
+    pub target_dir: Option<PathBuf>,
+    /// Number of payload files extracted in ZIP portable mode (`0` when delegated to an executable).
+    pub extracted_files: usize,
+}
+
+/// Planned non-shell process command ready for inspection or execution.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PlannedCommand {
+    /// Program to execute directly (never a shell).
+    pub program: PathBuf,
+    /// Positional arguments passed to `program`.
+    pub args: Vec<String>,
+    /// Special trailing unquoted NSIS `/D=<path>` argument, rendered unquoted via `raw_arg` on Windows.
+    pub nsis_raw_target_dir: Option<PathBuf>,
+}
+
+/// Failure planning, downloading, verifying, extracting, or running a Windows installer.
+#[derive(Debug)]
+pub enum Error {
+    /// Invalid URL, SHA-256, path, property name/value, or configuration.
+    Invalid(&'static str),
+    /// Requested option or mode is not supported for this installer format.
+    UnsupportedOption(String),
+    /// HTTPS download failed.
+    Http(reqwest::Error),
+    /// Remote server returned non-success HTTP status or disallowed redirect.
+    Status(StatusCode),
+    /// Remote payload exceeded [`InstallRequest::max_download_bytes`].
+    DownloadLimitExceeded,
+    /// Verified SHA-256 digest did not match the expected lowercase 64-hex string.
+    ChecksumMismatch {
+        /// Caller-provided expected SHA-256 hex digest.
+        expected: String,
+        /// Actual computed SHA-256 hex digest.
+        actual: String,
+    },
+    /// Filesystem or process spawn error.
+    Io(io::Error),
+    /// ZIP archive / OPC extraction failure.
+    Zip(String),
+    /// User or policy cancelled setup (MSI `1602`, Inno `2`/`5`, NSIS `1`).
+    UserCancelled(i32),
+    /// Fatal installation failure with mapped diagnosis.
+    FatalInstallError {
+        /// Installer exit code.
+        code: i32,
+        /// Human-readable cause.
+        detail: &'static str,
+        /// Captured stderr bytes.
+        stderr: Vec<u8>,
+    },
+    /// Another Windows Installer transaction is already active (`1618`).
+    AnotherInstallInProgress,
+    /// Windows Installer could not open the MSI package (`1619`).
+    PackageOpenFailed,
+    /// System policy prohibited installation (`1625`).
+    PolicyProhibited,
+    /// Another version of this product is already installed (`1638`).
+    AnotherVersionInstalled,
+    /// Unclassified non-zero installer exit code.
+    CommandFailed {
+        /// Exit code (`-1` if terminated by signal).
+        code: i32,
+        /// Captured stderr bytes.
+        stderr: Vec<u8>,
+    },
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Invalid(msg) => write!(f, "invalid installer request: {msg}"),
+            Self::UnsupportedOption(msg) => write!(f, "unsupported installer option: {msg}"),
+            Self::Http(err) => write!(f, "installer download: {err}"),
+            Self::Status(status) => write!(f, "installer download HTTP {status}"),
+            Self::DownloadLimitExceeded => f.write_str("installer download exceeded byte limit"),
+            Self::ChecksumMismatch { expected, actual } => {
+                write!(f, "SHA-256 mismatch: expected {expected}, got {actual}")
+            }
+            Self::Io(err) => write!(f, "installer I/O: {err}"),
+            Self::Zip(msg) => write!(f, "portable archive extraction: {msg}"),
+            Self::UserCancelled(code) => write!(f, "installer cancelled (exit code {code})"),
+            Self::FatalInstallError { code, detail, .. } => {
+                write!(f, "installer failed (exit code {code}): {detail}")
+            }
+            Self::AnotherInstallInProgress => {
+                f.write_str("another Windows Installer transaction is in progress (1618)")
+            }
+            Self::PackageOpenFailed => {
+                f.write_str("Windows Installer could not open package (1619)")
+            }
+            Self::PolicyProhibited => {
+                f.write_str("installation prohibited by system policy (1625)")
+            }
+            Self::AnotherVersionInstalled => {
+                f.write_str("another version of this product is already installed (1638)")
+            }
+            Self::CommandFailed { code, stderr } => write!(
+                f,
+                "installer exited with code {code}: {}",
+                String::from_utf8_lossy(stderr).trim_end()
+            ),
+        }
+    }
+}
+
+impl StdError for Error {
+    fn source(&self) -> Option<&(dyn StdError + 'static)> {
+        match self {
+            Self::Http(err) => Some(err),
+            Self::Io(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+fn validate_safe_text(value: &str, msg: &'static str) -> Result<(), Error> {
+    if value.is_empty()
+        || value
+            .chars()
+            .any(|c| c == '\0' || c.is_control() || c == '"')
+    {
+        return Err(Error::Invalid(msg));
+    }
+    Ok(())
+}
+
+fn validate_property_key(key: &str) -> Result<(), Error> {
+    if key.is_empty()
+        || !key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.'))
+    {
+        return Err(Error::Invalid("invalid installer property name"));
+    }
+    Ok(())
+}
+
+fn validate_sha256_hex(hex: &str) -> Result<String, Error> {
+    if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(Error::Invalid("expected 64-character hex SHA-256 digest"));
+    }
+    Ok(hex.to_ascii_lowercase())
+}
+
+fn validate_target_dir(path: &Path, require_absolute: bool) -> Result<(), Error> {
+    let text = path
+        .to_str()
+        .ok_or(Error::Invalid("target directory must be valid UTF-8"))?;
+    validate_safe_text(text, "unsafe characters in target directory")?;
+    if require_absolute && !path.is_absolute() {
+        return Err(Error::Invalid("target directory must be an absolute path"));
+    }
+    Ok(())
+}
+
+fn msiexec_path(req: &InstallRequest) -> PathBuf {
+    req.msiexec_executable
+        .clone()
+        .unwrap_or_else(|| PathBuf::from("msiexec"))
+}
+
+fn powershell_path(req: &InstallRequest) -> PathBuf {
+    req.powershell_executable
+        .clone()
+        .unwrap_or_else(|| PathBuf::from("powershell"))
+}
+
+/// Plans the exact process invocation for `installer_path` and `req`.
+///
+/// Direct OPC/NuGet ZIP extractions in [`InstallMode::Portable`] do not spawn an external installer
+/// and therefore return `Ok(None)`.
+pub fn plan_install(
+    installer_path: &Path,
+    req: &InstallRequest,
+) -> Result<Option<PlannedCommand>, Error> {
+    let inst_str = installer_path
+        .to_str()
+        .ok_or(Error::Invalid("installer path must be valid UTF-8"))?;
+    validate_safe_text(inst_str, "unsafe characters in installer path")?;
+
+    match (&req.mode, req.kind) {
+        (InstallMode::Portable(cfg), InstallerKind::Msix | InstallerKind::Appx) => {
+            validate_target_dir(&cfg.target_dir, false)?;
+            if cfg.allow_archive_extraction {
+                return Ok(None);
+            }
+            if let Some(unpacker) = &cfg.external_unpacker {
+                let mut args = cfg.extra_args.clone();
+                args.push(inst_str.to_owned());
+                return Ok(Some(PlannedCommand {
+                    program: unpacker.clone(),
+                    args,
+                    nsis_raw_target_dir: None,
+                }));
+            }
+            Err(Error::UnsupportedOption(
+                "MSIX/AppX portable mode requires allow_archive_extraction or external_unpacker"
+                    .to_owned(),
+            ))
+        }
+        (InstallMode::Portable(cfg), InstallerKind::Squirrel) => {
+            validate_target_dir(&cfg.target_dir, false)?;
+            if cfg.allow_archive_extraction
+                && installer_path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| {
+                        e.eq_ignore_ascii_case("nupkg") || e.eq_ignore_ascii_case("zip")
+                    })
+            {
+                return Ok(None);
+            }
+            if let Some(unpacker) = &cfg.external_unpacker {
+                let mut args = cfg.extra_args.clone();
+                args.push(inst_str.to_owned());
+                return Ok(Some(PlannedCommand {
+                    program: unpacker.clone(),
+                    args,
+                    nsis_raw_target_dir: None,
+                }));
+            }
+            if cfg.allow_archive_extraction {
+                return Err(Error::UnsupportedOption(
+                    "Squirrel EXE portable extraction requires a .nupkg payload or external_unpacker"
+                        .to_owned(),
+                ));
+            }
+            Err(Error::UnsupportedOption(
+                "Squirrel portable mode requires a .nupkg package with allow_archive_extraction or external_unpacker"
+                    .to_owned(),
+            ))
+        }
+        (InstallMode::Portable(cfg), InstallerKind::Msi) => {
+            validate_target_dir(&cfg.target_dir, true)?;
+            let mut args = vec![
+                "/a".to_owned(),
+                inst_str.to_owned(),
+                "/qn".to_owned(),
+                format!("TARGETDIR={}", cfg.target_dir.display()),
+            ];
+            push_msi_properties_and_log(&mut args, req)?;
+            args.extend(cfg.extra_args.iter().cloned());
+            Ok(Some(PlannedCommand {
+                program: msiexec_path(req),
+                args,
+                nsis_raw_target_dir: None,
+            }))
+        }
+        (InstallMode::Standard, InstallerKind::Msi) => {
+            let mut args = vec![
+                "/i".to_owned(),
+                inst_str.to_owned(),
+                "/qn".to_owned(),
+                "/norestart".to_owned(),
+            ];
+            match req.scope {
+                InstallScope::Machine => args.push("ALLUSERS=1".to_owned()),
+                InstallScope::User => {
+                    args.push("ALLUSERS=".to_owned());
+                    args.push("MSIINSTALLPERUSER=1".to_owned());
+                }
+                InstallScope::Default => {}
+            }
+            if let Some(dir) = &req.target_dir {
+                validate_target_dir(dir, false)?;
+                let prop = req.target_dir_property.as_deref().unwrap_or("TARGETDIR");
+                validate_property_key(prop)?;
+                args.push(format!("{prop}={}", dir.display()));
+            }
+            push_msi_properties_and_log(&mut args, req)?;
+            Ok(Some(PlannedCommand {
+                program: msiexec_path(req),
+                args,
+                nsis_raw_target_dir: None,
+            }))
+        }
+        (InstallMode::Standard, InstallerKind::Msix | InstallerKind::Appx) => {
+            if req.target_dir.is_some() {
+                return Err(Error::UnsupportedOption(
+                    "MSIX/AppX standard installs do not accept a custom target_dir".to_owned(),
+                ));
+            }
+            let escaped_path = inst_str.replace('\'', "''");
+            let mut ps = match req.scope {
+                InstallScope::Machine => format!(
+                    "Add-AppxProvisionedPackage -Online -PackagePath '{escaped_path}' -SkipLicense"
+                ),
+                InstallScope::User | InstallScope::Default => {
+                    let mut cmd =
+                        format!("Add-AppxPackage -Path '{escaped_path}' -ForceApplicationShutdown");
+                    if req.allow_unsigned_appx {
+                        cmd.push_str(" -AllowUnsigned");
+                    }
+                    cmd
+                }
+            };
+            if let Some(log) = &req.log_file {
+                let log_str = log.to_str().ok_or(Error::Invalid("invalid log path"))?;
+                validate_safe_text(log_str, "unsafe characters in log path")?;
+                let escaped_log = log_str.replace('\'', "''");
+                ps.push_str(&format!(
+                    " *>&1 | Out-File -FilePath '{escaped_log}' -Encoding utf8"
+                ));
+            }
+            Ok(Some(PlannedCommand {
+                program: powershell_path(req),
+                args: vec![
+                    "-NoProfile".to_owned(),
+                    "-NonInteractive".to_owned(),
+                    "-Command".to_owned(),
+                    ps,
+                ],
+                nsis_raw_target_dir: None,
+            }))
+        }
+        (mode, InstallerKind::Nsis) => {
+            let effective_dir = match mode {
+                InstallMode::Portable(cfg) => Some(&cfg.target_dir),
+                InstallMode::Standard => req.target_dir.as_ref(),
+            };
+            let mut args = vec!["/S".to_owned()];
+            if let InstallMode::Portable(cfg) = mode {
+                args.extend(cfg.extra_args.iter().cloned());
+            }
+            let nsis_raw_target_dir = if let Some(dir) = effective_dir {
+                validate_target_dir(dir, true)?;
+                Some(dir.clone())
+            } else {
+                None
+            };
+            Ok(Some(PlannedCommand {
+                program: installer_path.to_path_buf(),
+                args,
+                nsis_raw_target_dir,
+            }))
+        }
+        (mode, InstallerKind::InnoSetup) => {
+            let mut args = vec![
+                "/VERYSILENT".to_owned(),
+                "/SUPPRESSMSGBOXES".to_owned(),
+                "/NORESTART".to_owned(),
+                "/SP-".to_owned(),
+            ];
+            let effective_dir = match mode {
+                InstallMode::Portable(cfg) => {
+                    args.push("/CURRENTUSER".to_owned());
+                    args.push("/NOICONS".to_owned());
+                    Some(&cfg.target_dir)
+                }
+                InstallMode::Standard => {
+                    match req.scope {
+                        InstallScope::User => args.push("/CURRENTUSER".to_owned()),
+                        InstallScope::Machine => args.push("/ALLUSERS".to_owned()),
+                        InstallScope::Default => {}
+                    }
+                    req.target_dir.as_ref()
+                }
+            };
+            if let Some(dir) = effective_dir {
+                validate_target_dir(dir, false)?;
+                args.push(format!("/DIR={}", dir.display()));
+            }
+            if let Some(log) = &req.log_file {
+                let log_str = log.to_str().ok_or(Error::Invalid("invalid log path"))?;
+                validate_safe_text(log_str, "unsafe characters in log path")?;
+                args.push(format!("/LOG={log_str}"));
+            }
+            if let InstallMode::Portable(cfg) = mode {
+                args.extend(cfg.extra_args.iter().cloned());
+            }
+            Ok(Some(PlannedCommand {
+                program: installer_path.to_path_buf(),
+                args,
+                nsis_raw_target_dir: None,
+            }))
+        }
+        (InstallMode::Standard, InstallerKind::Squirrel) => {
+            if req.target_dir.is_some() {
+                return Err(Error::UnsupportedOption(
+                    "Squirrel.Windows installers do not accept a custom target_dir".to_owned(),
+                ));
+            }
+            Ok(Some(PlannedCommand {
+                program: installer_path.to_path_buf(),
+                args: vec!["--silent".to_owned()],
+                nsis_raw_target_dir: None,
+            }))
+        }
+        (InstallMode::Standard, InstallerKind::WixBurn) => {
+            let mut args = vec![
+                "/install".to_owned(),
+                "/quiet".to_owned(),
+                "/norestart".to_owned(),
+            ];
+            if let Some(log) = &req.log_file {
+                let log_str = log.to_str().ok_or(Error::Invalid("invalid log path"))?;
+                validate_safe_text(log_str, "unsafe characters in log path")?;
+                args.push("/log".to_owned());
+                args.push(log_str.to_owned());
+            }
+            if let Some(dir) = &req.target_dir {
+                validate_target_dir(dir, false)?;
+                let prop = req
+                    .target_dir_property
+                    .as_deref()
+                    .unwrap_or("InstallFolder");
+                validate_property_key(prop)?;
+                args.push(format!("{prop}={}", dir.display()));
+            }
+            for (k, v) in &req.properties {
+                validate_property_key(k)?;
+                validate_safe_text(v, "unsafe characters in bundle property")?;
+                args.push(format!("{k}={v}"));
+            }
+            Ok(Some(PlannedCommand {
+                program: installer_path.to_path_buf(),
+                args,
+                nsis_raw_target_dir: None,
+            }))
+        }
+        (InstallMode::Portable(cfg), InstallerKind::WixBurn) => {
+            validate_target_dir(&cfg.target_dir, false)?;
+            if let Some(unpacker) = &cfg.external_unpacker {
+                let mut args = cfg.extra_args.clone();
+                args.push(inst_str.to_owned());
+                return Ok(Some(PlannedCommand {
+                    program: unpacker.clone(),
+                    args,
+                    nsis_raw_target_dir: None,
+                }));
+            }
+            Err(Error::UnsupportedOption(
+                "WiX Burn portable mode requires external_unpacker (e.g. dark/wix toolset)"
+                    .to_owned(),
+            ))
+        }
+        (mode, InstallerKind::CustomExe) => {
+            let mut args = req.silent_args.clone();
+            if let InstallMode::Portable(cfg) = mode {
+                if let Some(unpacker) = &cfg.external_unpacker {
+                    let mut uargs = cfg.extra_args.clone();
+                    uargs.push(inst_str.to_owned());
+                    return Ok(Some(PlannedCommand {
+                        program: unpacker.clone(),
+                        args: uargs,
+                        nsis_raw_target_dir: None,
+                    }));
+                }
+                if args.is_empty() && cfg.extra_args.is_empty() {
+                    return Err(Error::UnsupportedOption(
+                        "CustomExe portable mode requires silent_args, extra_args, or external_unpacker"
+                            .to_owned(),
+                    ));
+                }
+                args.extend(cfg.extra_args.iter().cloned());
+            } else if args.is_empty() {
+                return Err(Error::Invalid("CustomExe requires silent_args"));
+            }
+            Ok(Some(PlannedCommand {
+                program: installer_path.to_path_buf(),
+                args,
+                nsis_raw_target_dir: None,
+            }))
+        }
+    }
+}
+
+fn push_msi_properties_and_log(args: &mut Vec<String>, req: &InstallRequest) -> Result<(), Error> {
+    for (k, v) in &req.properties {
+        validate_property_key(k)?;
+        validate_safe_text(v, "unsafe characters in MSI property")?;
+        args.push(format!("{k}={v}"));
+    }
+    if let Some(log) = &req.log_file {
+        let log_str = log.to_str().ok_or(Error::Invalid("invalid log path"))?;
+        validate_safe_text(log_str, "unsafe characters in log path")?;
+        args.push("/L*v".to_owned());
+        args.push(log_str.to_owned());
+    }
+    Ok(())
+}
+
+/// Plans uninstallation of an MSI product code (`{GUID}`) or `.msi` path.
+pub fn plan_uninstall_msi(
+    msi_or_product_code: &str,
+    log_file: Option<&Path>,
+    msiexec_executable: Option<&Path>,
+) -> Result<PlannedCommand, Error> {
+    validate_safe_text(msi_or_product_code, "unsafe characters in uninstall target")?;
+    let mut args = vec![
+        "/x".to_owned(),
+        msi_or_product_code.to_owned(),
+        "/qn".to_owned(),
+        "/norestart".to_owned(),
+    ];
+    if let Some(log) = log_file {
+        let log_str = log.to_str().ok_or(Error::Invalid("invalid log path"))?;
+        validate_safe_text(log_str, "unsafe characters in log path")?;
+        args.push("/L*v".to_owned());
+        args.push(log_str.to_owned());
+    }
+    Ok(PlannedCommand {
+        program: msiexec_executable
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("msiexec")),
+        args,
+        nsis_raw_target_dir: None,
+    })
+}
+
+/// Plans silent uninstallation of a WiX Burn bootstrapper.
+pub fn plan_uninstall_wix_burn(
+    bundle_exe: &Path,
+    log_file: Option<&Path>,
+) -> Result<PlannedCommand, Error> {
+    let mut args = vec![
+        "/uninstall".to_owned(),
+        "/quiet".to_owned(),
+        "/norestart".to_owned(),
+    ];
+    if let Some(log) = log_file {
+        let log_str = log.to_str().ok_or(Error::Invalid("invalid log path"))?;
+        validate_safe_text(log_str, "unsafe characters in log path")?;
+        args.push("/log".to_owned());
+        args.push(log_str.to_owned());
+    }
+    Ok(PlannedCommand {
+        program: bundle_exe.to_path_buf(),
+        args,
+        nsis_raw_target_dir: None,
+    })
+}
+
+/// Plans silent uninstallation via Squirrel `Update.exe --uninstall -s`.
+pub fn plan_uninstall_squirrel(update_exe: &Path) -> PlannedCommand {
+    PlannedCommand {
+        program: update_exe.to_path_buf(),
+        args: vec!["--uninstall".to_owned(), "-s".to_owned()],
+        nsis_raw_target_dir: None,
+    }
+}
+
+/// Interprets an installer process exit code into [`ExitOutcome`] or a structured [`Error`].
+pub fn classify_exit_code(
+    kind: InstallerKind,
+    code: i32,
+    extra_success: &[i32],
+    extra_reboot: &[i32],
+    stderr: Vec<u8>,
+) -> Result<ExitOutcome, Error> {
+    if extra_success.contains(&code) {
+        return Ok(ExitOutcome::Success);
+    }
+    if extra_reboot.contains(&code) {
+        return Ok(ExitOutcome::RebootRequired);
+    }
+    match kind {
+        InstallerKind::Msi | InstallerKind::WixBurn => match code {
+            0 => Ok(ExitOutcome::Success),
+            3010 => Ok(ExitOutcome::RebootRequired),
+            1641 => Ok(ExitOutcome::RebootInitiated),
+            1602 => Err(Error::UserCancelled(code)),
+            1603 => Err(Error::FatalInstallError {
+                code,
+                detail: "fatal error during Windows Installer installation",
+                stderr,
+            }),
+            1618 => Err(Error::AnotherInstallInProgress),
+            1619 => Err(Error::PackageOpenFailed),
+            1625 => Err(Error::PolicyProhibited),
+            1638 => Err(Error::AnotherVersionInstalled),
+            _ => Err(Error::CommandFailed { code, stderr }),
+        },
+        InstallerKind::InnoSetup => match code {
+            0 => Ok(ExitOutcome::Success),
+            8 => Ok(ExitOutcome::RebootRequired),
+            2 | 5 => Err(Error::UserCancelled(code)),
+            1 => Err(Error::FatalInstallError {
+                code,
+                detail: "Inno Setup failed to initialize",
+                stderr,
+            }),
+            3 | 4 | 6 | 7 => Err(Error::FatalInstallError {
+                code,
+                detail: "Inno Setup reported an installation error",
+                stderr,
+            }),
+            _ => Err(Error::CommandFailed { code, stderr }),
+        },
+        InstallerKind::Nsis => match code {
+            0 => Ok(ExitOutcome::Success),
+            1 => Err(Error::UserCancelled(code)),
+            2 => Err(Error::FatalInstallError {
+                code,
+                detail: "NSIS setup script aborted",
+                stderr,
+            }),
+            _ => Err(Error::CommandFailed { code, stderr }),
+        },
+        InstallerKind::Msix | InstallerKind::Appx => match code {
+            0 => Ok(ExitOutcome::Success),
+            3010 => Ok(ExitOutcome::RebootRequired),
+            _ => Err(Error::CommandFailed { code, stderr }),
+        },
+        InstallerKind::Squirrel | InstallerKind::CustomExe => match code {
+            0 => Ok(ExitOutcome::Success),
+            _ => Err(Error::CommandFailed { code, stderr }),
+        },
+    }
+}
+
+/// Blocking verified downloader and Windows installer runner.
+#[derive(Clone, Debug)]
+pub struct WinInstaller {
+    client: Client,
+}
+
+impl WinInstaller {
+    /// Creates a new [`WinInstaller`] enforcing HTTPS-only redirects.
+    pub fn new() -> Result<Self, Error> {
+        Self::with_timeout(Duration::from_secs(60))
+    }
+
+    /// Creates a [`WinInstaller`] with an explicit HTTP timeout.
+    pub fn with_timeout(timeout: Duration) -> Result<Self, Error> {
+        let policy = Policy::custom(|attempt| {
+            if attempt.url().scheme() == "https" && attempt.previous().len() <= MAX_REDIRECTS {
+                attempt.follow()
+            } else {
+                attempt.stop()
+            }
+        });
+        let client = Client::builder()
+            .timeout(timeout)
+            .redirect(policy)
+            .build()
+            .map_err(Error::Http)?;
+        Ok(Self { client })
+    }
+
+    /// Downloads `url` over HTTPS, verifies its SHA-256 digest, and installs/extracts per `req`.
+    pub fn install_https(
+        &self,
+        url: &str,
+        expected_sha256: &str,
+        req: &InstallRequest,
+    ) -> Result<InstallOutcome, Error> {
+        let parsed = reqwest::Url::parse(url).map_err(|_| Error::Invalid("invalid HTTPS URL"))?;
+        if parsed.scheme() != "https" || parsed.host_str().is_none() {
+            return Err(Error::Invalid("installer URL must use HTTPS"));
+        }
+        let expected = validate_sha256_hex(expected_sha256)?;
+        let resp = self
+            .client
+            .get(parsed.clone())
+            .send()
+            .map_err(Error::Http)?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(Error::Status(status));
+        }
+
+        let staging = TempDir::new().map_err(Error::Io)?;
+        let filename = parsed
+            .path_segments()
+            .and_then(|mut s| s.next_back())
+            .filter(|s| !s.is_empty() && !s.contains('/') && !s.contains('\\'))
+            .unwrap_or(default_filename(req.kind));
+        let staged_path = staging.path().join(filename);
+        stream_and_verify(resp, &staged_path, req.max_download_bytes, &expected)?;
+        self.execute_verified(&staged_path, req)
+    }
+
+    /// Verifies a local installer artifact against `expected_sha256` and installs/extracts per `req`.
+    pub fn install_local(
+        &self,
+        installer_path: &Path,
+        expected_sha256: &str,
+        req: &InstallRequest,
+    ) -> Result<InstallOutcome, Error> {
+        let expected = validate_sha256_hex(expected_sha256)?;
+        verify_file_sha256(installer_path, &expected)?;
+        self.execute_verified(installer_path, req)
+    }
+
+    fn execute_verified(
+        &self,
+        installer_path: &Path,
+        req: &InstallRequest,
+    ) -> Result<InstallOutcome, Error> {
+        let planned = plan_install(installer_path, req)?;
+        match planned {
+            None => {
+                let InstallMode::Portable(cfg) = &req.mode else {
+                    return Err(Error::Invalid("direct extraction requires portable mode"));
+                };
+                let count = extract_portable_zip(
+                    installer_path,
+                    &cfg.target_dir,
+                    req.kind,
+                    req.max_extract_bytes,
+                )?;
+                if cfg.keep_installer_copy
+                    && let Some(name) = installer_path.file_name()
+                {
+                    fs::copy(installer_path, cfg.target_dir.join(name)).map_err(Error::Io)?;
+                }
+                Ok(InstallOutcome {
+                    kind: req.kind,
+                    mode_portable: true,
+                    exit_code: 0,
+                    exit_outcome: ExitOutcome::Success,
+                    target_dir: Some(cfg.target_dir.clone()),
+                    extracted_files: count,
+                })
+            }
+            Some(cmd_plan) => {
+                let output = run_planned(&cmd_plan)?;
+                let code = output.status.code().unwrap_or(-1);
+                let exit_outcome = classify_exit_code(
+                    req.kind,
+                    code,
+                    &req.extra_success_codes,
+                    &req.extra_reboot_codes,
+                    output.stderr,
+                )?;
+                let (mode_portable, target_dir) = match &req.mode {
+                    InstallMode::Portable(cfg) => (true, Some(cfg.target_dir.clone())),
+                    InstallMode::Standard => (false, req.target_dir.clone()),
+                };
+                Ok(InstallOutcome {
+                    kind: req.kind,
+                    mode_portable,
+                    exit_code: code,
+                    exit_outcome,
+                    target_dir,
+                    extracted_files: 0,
+                })
+            }
+        }
+    }
+}
+
+fn default_filename(kind: InstallerKind) -> &'static str {
+    match kind {
+        InstallerKind::Msi => "installer.msi",
+        InstallerKind::Msix => "installer.msix",
+        InstallerKind::Appx => "installer.appx",
+        InstallerKind::Nsis
+        | InstallerKind::InnoSetup
+        | InstallerKind::Squirrel
+        | InstallerKind::WixBurn
+        | InstallerKind::CustomExe => "installer.exe",
+    }
+}
+
+fn stream_and_verify(
+    mut reader: impl Read,
+    dest: &Path,
+    max_bytes: u64,
+    expected_sha256: &str,
+) -> Result<(), Error> {
+    let mut file = File::create(dest).map_err(Error::Io)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total: u64 = 0;
+    loop {
+        let n = reader.read(&mut buf).map_err(Error::Io)?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(n as u64);
+        if total > max_bytes {
+            return Err(Error::DownloadLimitExceeded);
+        }
+        hasher.update(&buf[..n]);
+        file.write_all(&buf[..n]).map_err(Error::Io)?;
+    }
+    file.sync_all().map_err(Error::Io)?;
+    let actual = hex_lower(&hasher.finalize());
+    if actual != expected_sha256 {
+        return Err(Error::ChecksumMismatch {
+            expected: expected_sha256.to_owned(),
+            actual,
+        });
+    }
+    Ok(())
+}
+
+fn verify_file_sha256(path: &Path, expected_sha256: &str) -> Result<(), Error> {
+    let mut file = File::open(path).map_err(Error::Io)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf).map_err(Error::Io)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let actual = hex_lower(&hasher.finalize());
+    if actual != expected_sha256 {
+        return Err(Error::ChecksumMismatch {
+            expected: expected_sha256.to_owned(),
+            actual,
+        });
+    }
+    Ok(())
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0F) as usize] as char);
+    }
+    out
+}
+
+fn run_planned(plan: &PlannedCommand) -> Result<Output, Error> {
+    let mut cmd = Command::new(&plan.program);
+    cmd.args(&plan.args);
+    if let Some(dir) = &plan.nsis_raw_target_dir {
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            // NSIS requires `/D=C:\Path With Spaces` as an unquoted raw trailing argument.
+            cmd.raw_arg(format!("/D={}", dir.display()));
+        }
+        #[cfg(not(windows))]
+        {
+            cmd.arg(format!("/D={}", dir.display()));
+        }
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(Error::Io)
+}
+
+fn extract_portable_zip(
+    archive_path: &Path,
+    target_dir: &Path,
+    kind: InstallerKind,
+    max_extract_bytes: u64,
+) -> Result<usize, Error> {
+    fs::create_dir_all(target_dir).map_err(Error::Io)?;
+    let file = File::open(archive_path).map_err(Error::Io)?;
+    let mut archive = ZipArchive::new(file).map_err(|e| Error::Zip(e.to_string()))?;
+    let mut total_written: u64 = 0;
+    let mut extracted_files: usize = 0;
+
+    for i in 0..archive.len() {
+        let entry = archive.by_index(i).map_err(|e| Error::Zip(e.to_string()))?;
+        if entry.is_dir() {
+            continue;
+        }
+        if entry.is_symlink() {
+            return Err(Error::Zip(
+                "symlinks inside installer archives are rejected".to_owned(),
+            ));
+        }
+        let raw_name = entry
+            .name()
+            .map_err(|e| Error::Zip(e.to_string()))?
+            .into_owned();
+        let rel = sanitize_relative_path(&raw_name)?;
+        let Some(mapped) = map_portable_entry(kind, &rel) else {
+            continue;
+        };
+        let out_path = target_dir.join(&mapped);
+        if let Some(parent) = out_path.parent() {
+            fs::create_dir_all(parent).map_err(Error::Io)?;
+        }
+        let mut out_file = File::create(&out_path).map_err(Error::Io)?;
+        let mut limited = entry.take(
+            max_extract_bytes
+                .saturating_sub(total_written)
+                .saturating_add(1),
+        );
+        let mut buf = [0u8; 32 * 1024];
+        loop {
+            let n = limited.read(&mut buf).map_err(Error::Io)?;
+            if n == 0 {
+                break;
+            }
+            total_written = total_written.saturating_add(n as u64);
+            if total_written > max_extract_bytes {
+                return Err(Error::Zip(
+                    "portable extraction exceeded max_extract_bytes limit".to_owned(),
+                ));
+            }
+            out_file.write_all(&buf[..n]).map_err(Error::Io)?;
+        }
+        extracted_files += 1;
+    }
+    Ok(extracted_files)
+}
+
+fn sanitize_relative_path(name: &str) -> Result<PathBuf, Error> {
+    let normalized = name.replace('\\', "/");
+    if normalized.starts_with('/') || normalized.contains(':') {
+        return Err(Error::Zip(format!("unsafe archive path `{name}`")));
+    }
+    let mut rel = PathBuf::new();
+    for comp in Path::new(&normalized).components() {
+        match comp {
+            Component::Normal(seg) => rel.push(seg),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(Error::Zip(format!("unsafe archive path `{name}`")));
+            }
+        }
+    }
+    if rel.as_os_str().is_empty() {
+        return Err(Error::Zip("empty archive entry path".to_owned()));
+    }
+    Ok(rel)
+}
+
+fn map_portable_entry(kind: InstallerKind, rel: &Path) -> Option<PathBuf> {
+    let rel_str = rel.to_string_lossy();
+    match kind {
+        InstallerKind::Msix | InstallerKind::Appx => {
+            if rel_str.eq_ignore_ascii_case("[Content_Types].xml")
+                || rel_str.eq_ignore_ascii_case("AppxSignature.p7x")
+                || rel_str.eq_ignore_ascii_case("AppxBlockMap.xml")
+                || rel_str.starts_with("AppxMetadata/")
+            {
+                return None;
+            }
+            Some(rel.to_path_buf())
+        }
+        InstallerKind::Squirrel => {
+            let mut comps = rel.components();
+            if let (Some(Component::Normal(first)), Some(Component::Normal(_tfm))) =
+                (comps.next(), comps.next())
+                && first.eq_ignore_ascii_case("lib")
+            {
+                let rest: PathBuf = comps.collect();
+                return if rest.as_os_str().is_empty() {
+                    None
+                } else {
+                    Some(rest)
+                };
+            }
+            None
+        }
+        _ => Some(rel.to_path_buf()),
+    }
+}

@@ -85,13 +85,13 @@ fn yum_operations_and_queries() {
     let pkg = PackageName::new("curl").unwrap();
 
     retry(|| yum.install(&pkg)).unwrap();
-    assert_eq!(fake.args(), vec!["install", "-y", "--", "curl"]);
+    assert_eq!(fake.args(), vec!["install", "-y", "curl"]);
 
     retry(|| yum.update(&pkg)).unwrap();
-    assert_eq!(fake.args(), vec!["update", "-y", "--", "curl"]);
+    assert_eq!(fake.args(), vec!["update", "-y", "curl"]);
 
     retry(|| yum.remove(&pkg)).unwrap();
-    assert_eq!(fake.args(), vec!["remove", "-y", "--", "curl"]);
+    assert_eq!(fake.args(), vec!["remove", "-y", "curl"]);
 
     retry(|| yum.update_sources()).unwrap();
     assert_eq!(fake.args(), vec!["makecache"]);

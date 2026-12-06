@@ -19,10 +19,28 @@ readme = "README.md"
 # still resolves and pins these crates for every platform.
 [target.'cfg(unix)'.dev-dependencies]
 neotales-ospm-apt-cli = { path = "../apt-cli", version = "0.0.0-alpha.0", features = ["cli"] }
-neotales-ospm-core = { path = "../core", version = "0.0.0-alpha.0" }
+neotales-ospm-cabal-cli = { path = "../cabal-cli", version = "0.0.0-alpha.0" }
+neotales-ospm-composer-cli = { path = "../composer-cli", version = "0.0.0-alpha.0" }
+neotales-ospm-dnf-cli = { path = "../dnf-cli", version = "0.0.0-alpha.0" }
+neotales-ospm-dotnet-tool = { path = "../dotnet-tool", version = "0.0.0-alpha.0" }
+neotales-ospm-gem-cli = { path = "../gem-cli", version = "0.0.0-alpha.0" }
+neotales-ospm-jbang-cli = { path = "../jbang-cli", version = "0.0.0-alpha.0" }
+neotales-ospm-luarocks-cli = { path = "../luarocks-cli", version = "0.0.0-alpha.0" }
+neotales-ospm-mint-cli = { path = "../mint-cli", version = "0.0.0-alpha.0" }
+neotales-ospm-mix-escript = { path = "../mix-escript", version = "0.0.0-alpha.0" }
+neotales-ospm-rv-tool = { path = "../rv-tool", version = "0.0.0-alpha.0" }
+neotales-ospm-uv-tool = { path = "../uv-tool", version = "0.0.0-alpha.0" }
 # Pinned exactly: a container test harness must not drift with a semver update.
 testcontainers = { version = "=0.28.0", features = ["blocking"] }
 tempfile = "3.27"
+
+[dev-dependencies]
+neotales-ospm-chocolatey-cli = { path = "../chocolatey-cli", version = "0.0.0-alpha.0" }
+neotales-ospm-core = { path = "../core", version = "0.0.0-alpha.0" }
+neotales-ospm-macports-cli = { path = "../macports-cli", version = "0.0.0-alpha.0" }
+neotales-ospm-scoop-cli = { path = "../scoop-cli", version = "0.0.0-alpha.0" }
+neotales-ospm-winget = { path = "../winget", version = "0.0.0-alpha.0" }
+neotales-ospm-winget-cli = { path = "../winget-cli", version = "0.0.0-alpha.0" }
 
 [lints]
 workspace = true

@@ -1,0 +1,290 @@
+//! Planning, exit-code, SHA-256 verification, and portable extraction tests for `neotales-ospm-win-installer`.
+
+use std::fs;
+use std::io::Write;
+use std::path::Path;
+
+use neotales_ospm_win_installer::{
+    Error, ExitOutcome, InstallMode, InstallRequest, InstallScope, InstallerKind, PortableConfig,
+    WinInstaller, classify_exit_code, detect_kind_from_path, plan_install, plan_uninstall_msi,
+    plan_uninstall_squirrel, plan_uninstall_wix_burn,
+};
+use sha2::{Digest, Sha256};
+use zip::ZipWriter;
+use zip::write::SimpleFileOptions;
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+#[test]
+fn detects_unambiguous_extensions_only() {
+    assert_eq!(
+        detect_kind_from_path(Path::new("app.msi")),
+        Some(InstallerKind::Msi)
+    );
+    assert_eq!(
+        detect_kind_from_path(Path::new("app.MSIX")),
+        Some(InstallerKind::Msix)
+    );
+    assert_eq!(
+        detect_kind_from_path(Path::new("app.appxbundle")),
+        Some(InstallerKind::Appx)
+    );
+    assert_eq!(
+        detect_kind_from_path(Path::new("app-1.0-full.nupkg")),
+        Some(InstallerKind::Squirrel)
+    );
+    assert_eq!(detect_kind_from_path(Path::new("setup.exe")), None);
+}
+
+#[test]
+fn plans_standard_and_portable_installers() {
+    let dir = tempfile::tempdir().unwrap();
+    let abs_target = dir.path().join("install target");
+    let msi_path = dir.path().join("tool.msi");
+
+    // MSI standard per-user with custom directory property
+    let msi_std = InstallRequest::new(InstallerKind::Msi)
+        .with_scope(InstallScope::User)
+        .with_target_dir(&abs_target)
+        .with_target_dir_property("INSTALLDIR")
+        .with_property("ARPSYSTEMCOMPONENT", "1");
+    let plan = plan_install(&msi_path, &msi_std).unwrap().unwrap();
+    assert!(plan.args.contains(&"/i".to_owned()));
+    assert!(plan.args.contains(&"MSIINSTALLPERUSER=1".to_owned()));
+    assert!(
+        plan.args
+            .contains(&format!("INSTALLDIR={}", abs_target.display()))
+    );
+    assert!(plan.args.contains(&"ARPSYSTEMCOMPONENT=1".to_owned()));
+
+    // MSI portable (/a admin install)
+    let msi_portable = InstallRequest::new(InstallerKind::Msi)
+        .with_mode(InstallMode::Portable(PortableConfig::new(&abs_target)));
+    let a_plan = plan_install(&msi_path, &msi_portable).unwrap().unwrap();
+    assert_eq!(a_plan.args[0], "/a");
+    assert!(a_plan.args.contains(&"/qn".to_owned()));
+    assert!(
+        a_plan
+            .args
+            .contains(&format!("TARGETDIR={}", abs_target.display()))
+    );
+
+    // NSIS requires absolute path & sets nsis_raw_target_dir strictly last
+    let exe_path = dir.path().join("setup.exe");
+    let nsis_rel = InstallRequest::new(InstallerKind::Nsis).with_target_dir("relative/dir");
+    assert!(matches!(
+        plan_install(&exe_path, &nsis_rel),
+        Err(Error::Invalid(_))
+    ));
+    let nsis_ok = InstallRequest::new(InstallerKind::Nsis).with_target_dir(&abs_target);
+    let nsis_plan = plan_install(&exe_path, &nsis_ok).unwrap().unwrap();
+    assert_eq!(nsis_plan.args, vec!["/S"]);
+    assert_eq!(
+        nsis_plan.nsis_raw_target_dir.as_deref(),
+        Some(abs_target.as_path())
+    );
+
+    // Inno Setup portable includes /CURRENTUSER /NOICONS /DIR=
+    let inno_port = InstallRequest::new(InstallerKind::InnoSetup)
+        .with_mode(InstallMode::Portable(PortableConfig::new(&abs_target)));
+    let inno_plan = plan_install(&exe_path, &inno_port).unwrap().unwrap();
+    assert!(inno_plan.args.contains(&"/VERYSILENT".to_owned()));
+    assert!(inno_plan.args.contains(&"/CURRENTUSER".to_owned()));
+    assert!(inno_plan.args.contains(&"/NOICONS".to_owned()));
+    assert!(
+        inno_plan
+            .args
+            .contains(&format!("/DIR={}", abs_target.display()))
+    );
+
+    // Squirrel & MSIX reject target_dir in standard mode
+    let sq_bad = InstallRequest::new(InstallerKind::Squirrel).with_target_dir(&abs_target);
+    assert!(matches!(
+        plan_install(&exe_path, &sq_bad),
+        Err(Error::UnsupportedOption(_))
+    ));
+    let msix_bad = InstallRequest::new(InstallerKind::Msix).with_target_dir(&abs_target);
+    assert!(matches!(
+        plan_install(Path::new("app.msix"), &msix_bad),
+        Err(Error::UnsupportedOption(_))
+    ));
+
+    // Uninstall helpers
+    assert_eq!(
+        plan_uninstall_msi("{1234}", None, None).unwrap().args[..3],
+        ["/x", "{1234}", "/qn"]
+    );
+    assert_eq!(
+        plan_uninstall_wix_burn(&exe_path, None).unwrap().args,
+        vec!["/uninstall", "/quiet", "/norestart"]
+    );
+    assert_eq!(
+        plan_uninstall_squirrel(&exe_path).args,
+        vec!["--uninstall", "-s"]
+    );
+}
+
+#[test]
+fn classifies_windows_installer_exit_codes() {
+    assert_eq!(
+        classify_exit_code(InstallerKind::Msi, 0, &[], &[], vec![]).unwrap(),
+        ExitOutcome::Success
+    );
+    assert_eq!(
+        classify_exit_code(InstallerKind::Msi, 3010, &[], &[], vec![]).unwrap(),
+        ExitOutcome::RebootRequired
+    );
+    assert_eq!(
+        classify_exit_code(InstallerKind::WixBurn, 1641, &[], &[], vec![]).unwrap(),
+        ExitOutcome::RebootInitiated
+    );
+    assert!(matches!(
+        classify_exit_code(InstallerKind::Msi, 1602, &[], &[], vec![]),
+        Err(Error::UserCancelled(1602))
+    ));
+    assert!(matches!(
+        classify_exit_code(InstallerKind::Msi, 1603, &[], &[], vec![]),
+        Err(Error::FatalInstallError { code: 1603, .. })
+    ));
+    assert!(matches!(
+        classify_exit_code(InstallerKind::Msi, 1618, &[], &[], vec![]),
+        Err(Error::AnotherInstallInProgress)
+    ));
+    assert!(matches!(
+        classify_exit_code(InstallerKind::Msi, 1625, &[], &[], vec![]),
+        Err(Error::PolicyProhibited)
+    ));
+    assert!(matches!(
+        classify_exit_code(InstallerKind::Msi, 1638, &[], &[], vec![]),
+        Err(Error::AnotherVersionInstalled)
+    ));
+    assert_eq!(
+        classify_exit_code(InstallerKind::InnoSetup, 8, &[], &[], vec![]).unwrap(),
+        ExitOutcome::RebootRequired
+    );
+    assert!(matches!(
+        classify_exit_code(InstallerKind::InnoSetup, 2, &[], &[], vec![]),
+        Err(Error::UserCancelled(2))
+    ));
+    assert!(matches!(
+        classify_exit_code(InstallerKind::Nsis, 1, &[], &[], vec![]),
+        Err(Error::UserCancelled(1))
+    ));
+    assert!(matches!(
+        classify_exit_code(InstallerKind::Nsis, 2, &[], &[], vec![]),
+        Err(Error::FatalInstallError { code: 2, .. })
+    ));
+}
+
+#[test]
+fn extracts_msix_and_squirrel_nupkg_portably_with_sha256_and_zip_slip_guards() {
+    let dir = tempfile::tempdir().unwrap();
+    let installer = WinInstaller::new().unwrap();
+
+    // 1. Valid MSIX archive extracts payload files and skips signature/blockmap metadata
+    let msix_file = dir.path().join("sample.msix");
+    {
+        let f = fs::File::create(&msix_file).unwrap();
+        let mut zw = ZipWriter::new(f);
+        zw.start_file("[Content_Types].xml", SimpleFileOptions::default())
+            .unwrap();
+        zw.write_all(b"<Types/>").unwrap();
+        zw.start_file("AppxBlockMap.xml", SimpleFileOptions::default())
+            .unwrap();
+        zw.write_all(b"<BlockMap/>").unwrap();
+        zw.start_file("bin/app.exe", SimpleFileOptions::default())
+            .unwrap();
+        zw.write_all(b"MZ-APP").unwrap();
+        zw.finish().unwrap();
+    }
+    let msix_bytes = fs::read(&msix_file).unwrap();
+    let msix_sha = sha256_hex(&msix_bytes);
+
+    let bad_sha = "0".repeat(64);
+    let out_dir = dir.path().join("msix-portable");
+    let req = InstallRequest::new(InstallerKind::Msix)
+        .with_mode(InstallMode::Portable(PortableConfig::new(&out_dir)));
+    assert!(matches!(
+        installer.install_local(&msix_file, &bad_sha, &req),
+        Err(Error::ChecksumMismatch { .. })
+    ));
+
+    let res = installer
+        .install_local(&msix_file, &msix_sha, &req)
+        .unwrap();
+    assert!(res.mode_portable);
+    assert_eq!(res.extracted_files, 1);
+    assert_eq!(fs::read(out_dir.join("bin/app.exe")).unwrap(), b"MZ-APP");
+    assert!(!out_dir.join("AppxBlockMap.xml").exists());
+
+    // 2. Valid Squirrel .nupkg strips `lib/<tfm>/` prefix cleanly
+    let nupkg_file = dir.path().join("app-1.0.0-full.nupkg");
+    {
+        let f = fs::File::create(&nupkg_file).unwrap();
+        let mut zw = ZipWriter::new(f);
+        zw.start_file("app.nuspec", SimpleFileOptions::default())
+            .unwrap();
+        zw.write_all(b"<package/>").unwrap();
+        zw.start_file("lib/net45/mytool.exe", SimpleFileOptions::default())
+            .unwrap();
+        zw.write_all(b"MZ-SQUIRREL").unwrap();
+        zw.finish().unwrap();
+    }
+    let sq_sha = sha256_hex(&fs::read(&nupkg_file).unwrap());
+    let sq_out = dir.path().join("sq-portable");
+    let sq_req = InstallRequest::new(InstallerKind::Squirrel)
+        .with_mode(InstallMode::Portable(PortableConfig::new(&sq_out)));
+    let sq_res = installer
+        .install_local(&nupkg_file, &sq_sha, &sq_req)
+        .unwrap();
+    assert_eq!(sq_res.extracted_files, 1);
+    assert_eq!(fs::read(sq_out.join("mytool.exe")).unwrap(), b"MZ-SQUIRREL");
+
+    // 3. Path traversal inside ZIP archive is rejected
+    let evil_msix = dir.path().join("evil.msix");
+    {
+        let f = fs::File::create(&evil_msix).unwrap();
+        let mut zw = ZipWriter::new(f);
+        zw.start_file("../escape.txt", SimpleFileOptions::default())
+            .unwrap();
+        zw.write_all(b"pwn").unwrap();
+        zw.finish().unwrap();
+    }
+    let evil_sha = sha256_hex(&fs::read(&evil_msix).unwrap());
+    let evil_req = InstallRequest::new(InstallerKind::Msix).with_mode(InstallMode::Portable(
+        PortableConfig::new(dir.path().join("evil-out")),
+    ));
+    assert!(matches!(
+        installer.install_local(&evil_msix, &evil_sha, &evil_req),
+        Err(Error::Zip(_))
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn executes_mock_installer_binary_and_interprets_reboot_exit_code() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("inno-mock.exe");
+    fs::write(&script, "#!/bin/sh\necho \"$@\" > \"$0.args\"\nexit 8\n").unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let sha = sha256_hex(&fs::read(&script).unwrap());
+    let installer = WinInstaller::new().unwrap();
+    let target = dir.path().join("portable-app");
+    let req = InstallRequest::new(InstallerKind::InnoSetup)
+        .with_mode(InstallMode::Portable(PortableConfig::new(&target)));
+
+    let outcome = installer.install_local(&script, &sha, &req).unwrap();
+    assert_eq!(outcome.exit_code, 8);
+    assert_eq!(outcome.exit_outcome, ExitOutcome::RebootRequired);
+    assert!(outcome.mode_portable);
+}

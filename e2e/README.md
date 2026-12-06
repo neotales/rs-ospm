@@ -104,3 +104,9 @@ testcontainers removes the container when `Container` is dropped, including on
 panic unwinding. The temporary wrapper directory is removed by `tempfile`.
 Package database changes and downloaded archives exist only inside the
 disposable container.
+
+## Additional container and host-runner suites
+
+- `tests/dnf.rs`: exercises `Dnf` against `fedora:41` (`update_sources`, `search`, `install`, `list`, `remove`).
+- `tests/language_tools.rs`: exercises `UvTool` (`ghcr.io/astral-sh/uv:python3.12-bookworm-slim`), `Gem` (`ruby:3.3-slim`), `Composer` (`composer:2`), `LuaRocks` (`alpine:3.21`), `DotnetTool` (`mcr.microsoft.com/dotnet/sdk:9.0-alpine`), `Jbang` (`eclipse-temurin:21-jdk`), `MixEscript` (`elixir:1.18-otp-27-slim`), `Cabal` (`haskell:9.6-slim`), and `RvTool` (`ubuntu:24.04`).
+- `tests/host_runners.rs`: gated behind `NEOTALES_OSPM_HOST_E2E=1` for read-only verification on GitHub Actions `windows-latest` (`choco`, `winget`) and `macos-latest` (`port`) runners.

@@ -1,0 +1,52 @@
+[package]
+name = "neotales-ospm-linux"
+description = "Feature-gated MIT bundle of Linux OS package manager clients and CLI backends"
+version = "0.0.0-alpha.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT"
+authors = ["x0craft"]
+repository = "https://github.com/neotales/rs-ospm"
+readme = "README.md"
+
+[features]
+default = []
+all = [
+    "apt",
+    "apt-cli",
+    "aur",
+    "dnf-cli",
+    "flatpak",
+    "flatpak-cli",
+    "pacman",
+    "pacman-cli",
+    "rpm",
+    "yum-cli",
+]
+all-cli = ["apt-cli", "dnf-cli", "flatpak-cli", "pacman-cli", "yum-cli"]
+apt = ["dep:neotales-ospm-apt"]
+apt-cli = ["dep:neotales-ospm-apt-cli"]
+aur = ["dep:neotales-ospm-aur"]
+dnf-cli = ["dep:neotales-ospm-dnf-cli"]
+flatpak = ["dep:neotales-ospm-flatpak"]
+flatpak-cli = ["dep:neotales-ospm-flatpak-cli"]
+pacman = ["dep:neotales-ospm-pacman"]
+pacman-cli = ["dep:neotales-ospm-pacman-cli"]
+rpm = ["dep:neotales-ospm-rpm"]
+yum-cli = ["dep:neotales-ospm-yum-cli"]
+
+[dependencies]
+neotales-ospm-apt = { path = "../../apt", version = "0.0.0-alpha.0", optional = true }
+neotales-ospm-apt-cli = { path = "../../apt-cli", version = "0.0.0-alpha.0", features = ["cli"], optional = true }
+neotales-ospm-aur = { path = "../../aur", version = "0.0.0-alpha.0", optional = true }
+neotales-ospm-core = { path = "../../core", version = "0.0.0-alpha.0" }
+neotales-ospm-dnf-cli = { path = "../../dnf-cli", version = "0.0.0-alpha.0", optional = true }
+neotales-ospm-flatpak = { path = "../../flatpak", version = "0.0.0-alpha.0", optional = true }
+neotales-ospm-flatpak-cli = { path = "../../flatpak-cli", version = "0.0.0-alpha.0", optional = true }
+neotales-ospm-pacman = { path = "../../pacman", version = "0.0.0-alpha.0", optional = true }
+neotales-ospm-pacman-cli = { path = "../../pacman-cli", version = "0.0.0-alpha.0", optional = true }
+neotales-ospm-rpm = { path = "../../rpm", version = "0.0.0-alpha.0", optional = true }
+neotales-ospm-yum-cli = { path = "../../yum-cli", version = "0.0.0-alpha.0", optional = true }
+
+[lints]
+workspace = true

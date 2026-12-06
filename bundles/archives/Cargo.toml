@@ -1,0 +1,32 @@
+[package]
+name = "neotales-ospm-archives"
+description = "Feature-gated MIT bundle of archive, release, GitHub, GitLab, Aqua, and Windows installer backends"
+version = "0.0.0-alpha.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT"
+authors = ["x0craft"]
+repository = "https://github.com/neotales/rs-ospm"
+readme = "README.md"
+
+[features]
+default = []
+all = ["aqua", "archive", "github", "gitlab", "release", "win-installer"]
+aqua = ["dep:neotales-ospm-aqua"]
+archive = ["dep:neotales-ospm-archive"]
+github = ["dep:neotales-ospm-github"]
+gitlab = ["dep:neotales-ospm-gitlab"]
+release = ["dep:neotales-ospm-release"]
+win-installer = ["dep:neotales-ospm-win-installer"]
+
+[dependencies]
+neotales-ospm-aqua = { path = "../../aqua", version = "0.0.0-alpha.0", optional = true }
+neotales-ospm-archive = { path = "../../archive", version = "0.0.0-alpha.0", optional = true }
+neotales-ospm-core = { path = "../../core", version = "0.0.0-alpha.0" }
+neotales-ospm-github = { path = "../../github", version = "0.0.0-alpha.0", optional = true }
+neotales-ospm-gitlab = { path = "../../gitlab", version = "0.0.0-alpha.0", optional = true }
+neotales-ospm-release = { path = "../../release", version = "0.0.0-alpha.0", optional = true }
+neotales-ospm-win-installer = { path = "../../win-installer", version = "0.0.0-alpha.0", optional = true }
+
+[lints]
+workspace = true

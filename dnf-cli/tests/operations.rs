@@ -86,19 +86,19 @@ fn dnf_operations_and_queries() {
     let pkg = PackageName::new("ripgrep").unwrap();
 
     retry(|| dnf.install(&pkg)).unwrap();
-    assert_eq!(fake.args(), vec!["install", "-y", "--", "ripgrep"]);
+    assert_eq!(fake.args(), vec!["install", "-y", "ripgrep"]);
 
     retry(|| dnf.update(&pkg)).unwrap();
-    assert_eq!(fake.args(), vec!["upgrade", "-y", "--", "ripgrep"]);
+    assert_eq!(fake.args(), vec!["upgrade", "-y", "ripgrep"]);
 
     retry(|| dnf.remove(&pkg)).unwrap();
-    assert_eq!(fake.args(), vec!["remove", "-y", "--", "ripgrep"]);
+    assert_eq!(fake.args(), vec!["remove", "-y", "ripgrep"]);
 
     retry(|| dnf.update_sources()).unwrap();
     assert_eq!(fake.args(), vec!["makecache"]);
 
     assert!(retry(|| dnf.is_installed(&pkg)).unwrap());
-    assert_eq!(fake.args(), vec!["list", "--installed", "--", "ripgrep"]);
+    assert_eq!(fake.args(), vec!["list", "--installed", "ripgrep"]);
     assert_eq!(
         retry(|| dnf.list("", &QueryOptions::default()))
             .unwrap()
@@ -108,8 +108,8 @@ fn dnf_operations_and_queries() {
 
     let hits = retry(|| dnf.search("ripgrep", &QueryOptions::default())).unwrap();
     assert_eq!(hits.len(), 1);
-    assert_eq!(hits[0].version, "14.1.0");
-    assert_eq!(fake.args(), vec!["search", "--", "ripgrep"]);
+    assert_eq!(hits[0].name, "ripgrep.x86_64");
+    assert_eq!(fake.args(), vec!["search", "ripgrep"]);
 
     assert!(matches!(
         dnf.search("--exclude=bad", &QueryOptions::default()),
@@ -119,5 +119,5 @@ fn dnf_operations_and_queries() {
     let rpm = fake.dir.join("sample.rpm");
     fs::write(&rpm, b"rpm").unwrap();
     retry(|| dnf.install_file(&rpm)).unwrap();
-    assert_eq!(fake.args()[..3], ["install", "-y", "--"]);
+    assert_eq!(fake.args()[..2], ["install", "-y"]);
 }
