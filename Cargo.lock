@@ -1443,7 +1443,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "neotales-ospm-aur"
+version = "0.0.0-alpha.0"
+dependencies = [
+ "neotales-ospm-core",
+ "reqwest",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "neotales-ospm-cargo-cli"
+version = "0.0.0-alpha.0"
+dependencies = [
+ "neotales-ospm-core",
+]
+
+[[package]]
+name = "neotales-ospm-chocolatey-cli"
 version = "0.0.0-alpha.0"
 dependencies = [
  "neotales-ospm-core",
@@ -1454,6 +1471,20 @@ name = "neotales-ospm-core"
 version = "0.0.0-alpha.0"
 
 [[package]]
+name = "neotales-ospm-dnf-cli"
+version = "0.0.0-alpha.0"
+dependencies = [
+ "neotales-ospm-core",
+]
+
+[[package]]
+name = "neotales-ospm-dotnet-tool"
+version = "0.0.0-alpha.0"
+dependencies = [
+ "neotales-ospm-core",
+]
+
+[[package]]
 name = "neotales-ospm-e2e"
 version = "0.0.0"
 dependencies = [
@@ -1461,6 +1492,20 @@ dependencies = [
  "neotales-ospm-core",
  "tempfile",
  "testcontainers",
+]
+
+[[package]]
+name = "neotales-ospm-flatpak-cli"
+version = "0.0.0-alpha.0"
+dependencies = [
+ "neotales-ospm-core",
+]
+
+[[package]]
+name = "neotales-ospm-freebsd-ports-cli"
+version = "0.0.0-alpha.0"
+dependencies = [
+ "neotales-ospm-core",
 ]
 
 [[package]]
@@ -1489,6 +1534,13 @@ dependencies = [
 [[package]]
 name = "neotales-ospm-go-cli"
 version = "0.0.0-alpha.0"
+
+[[package]]
+name = "neotales-ospm-macports-cli"
+version = "0.0.0-alpha.0"
+dependencies = [
+ "neotales-ospm-core",
+]
 
 [[package]]
 name = "neotales-ospm-pacman"
@@ -1523,6 +1575,27 @@ dependencies = [
 [[package]]
 name = "neotales-ospm-release"
 version = "0.0.0-alpha.0"
+
+[[package]]
+name = "neotales-ospm-scoop-cli"
+version = "0.0.0-alpha.0"
+dependencies = [
+ "neotales-ospm-core",
+]
+
+[[package]]
+name = "neotales-ospm-winget-cli"
+version = "0.0.0-alpha.0"
+dependencies = [
+ "neotales-ospm-core",
+]
+
+[[package]]
+name = "neotales-ospm-yum-cli"
+version = "0.0.0-alpha.0"
+dependencies = [
+ "neotales-ospm-core",
+]
 
 [[package]]
 name = "nix"

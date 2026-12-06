@@ -1,0 +1,131 @@
+//! Offline loopback RPC and process integration tests for `neotales-ospm-aur`.
+#![cfg(unix)]
+
+use std::fs;
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use neotales_ospm_aur::{Aur, AurError};
+use neotales_ospm_core::{IsInstalled, List, PackageName, QueryOptions, Remove, Search};
+
+static NEXT: AtomicU64 = AtomicU64::new(0);
+
+struct FakePacman {
+    dir: PathBuf,
+    exe: PathBuf,
+}
+
+impl FakePacman {
+    fn new(stdout: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "ospm-aur-{}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("pacman");
+        let script = "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$0.args\"\ncat \"$0.stdout\"\nexit 0\n";
+        fs::write(&exe, script).unwrap();
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(dir.join("pacman.stdout"), stdout).unwrap();
+        Self { dir, exe }
+    }
+
+    fn path(&self) -> &Path {
+        &self.exe
+    }
+
+    fn args(&self) -> Vec<String> {
+        fs::read_to_string(format!("{}.args", self.exe.display()))
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+}
+
+impl Drop for FakePacman {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn retry<T>(mut f: impl FnMut() -> Result<T, AurError>) -> Result<T, AurError> {
+    for attempt in 0..20 {
+        match f() {
+            Err(AurError::Io(e)) if e.raw_os_error() == Some(26) && attempt < 19 => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            res => return res,
+        }
+    }
+    unreachable!()
+}
+
+fn spawn_mock_rpc(body: &'static str) -> (String, thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut req = [0u8; 1024];
+            let _ = stream.read(&mut req);
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(response.as_bytes());
+        }
+    });
+    (format!("http://{addr}"), handle)
+}
+
+#[test]
+fn aur_search_info_foreign_list_and_remove() {
+    let fake = FakePacman::new("yay-bin 12.4.2-1\nparu-bin 2.0.4-1\n");
+    let aur = Aur::new().with_pacman(fake.path()).with_assume_yes(true);
+
+    let foreign = retry(|| aur.list("", &QueryOptions::default())).unwrap();
+    assert_eq!(foreign.len(), 2);
+    assert_eq!(fake.args(), vec!["-Qm"]);
+
+    assert!(retry(|| aur.is_installed(&PackageName::new("yay-bin").unwrap())).unwrap());
+
+    retry(|| aur.remove(&PackageName::new("yay-bin").unwrap())).unwrap();
+    assert_eq!(fake.args(), vec!["-R", "--noconfirm", "--", "yay-bin"]);
+
+    assert!(matches!(
+        Aur::new().with_rpc_base_url("http://aur.example.org"),
+        Err(AurError::InvalidBaseUrl)
+    ));
+
+    let (base_url, handle) = spawn_mock_rpc(
+        r#"{"type":"search","results":[{"Name":"yay-bin","Version":"12.4.2-1","Description":"AUR helper","PackageBase":"yay-bin"}]}"#,
+    );
+    let rpc_aur = Aur::new().with_rpc_base_url(base_url).unwrap();
+    let hits = rpc_aur.search("yay", &QueryOptions::default()).unwrap();
+    handle.join().unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].name, "yay-bin");
+    assert_eq!(hits[0].metadata["description"], "AUR helper");
+
+    let (info_url, info_handle) = spawn_mock_rpc(
+        r#"{"type":"multiinfo","results":[{"Name":"yay-bin","Version":"12.4.2-1","Maintainer":"jguer","PackageBase":"yay-bin"}]}"#,
+    );
+    let info_aur = Aur::new().with_rpc_base_url(info_url).unwrap();
+    let info = info_aur
+        .info(&PackageName::new("yay-bin").unwrap())
+        .unwrap()
+        .unwrap();
+    info_handle.join().unwrap();
+    assert_eq!(info.maintainer.as_deref(), Some("jguer"));
+}
