@@ -16,10 +16,10 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use neotales_ospm_apt_cli::Apt;
 use neotales_ospm_core::{
     Install, List, Package, PackageName, Pin, QueryOptions, Remove, Search, Update, UpdateSources,
 };
+use neotales_ospm_linux::apt_cli::Apt;
 use testcontainers::{
     Container, GenericImage, ImageExt,
     core::{ExecCommand, WaitFor},

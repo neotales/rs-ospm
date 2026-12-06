@@ -71,14 +71,14 @@ jobs:
         if: runner.os == 'Linux'
         env:
           NEOTALES_OSPM_TEST_APT: "1"
-        run: cargo test -p neotales-ospm-apt-cli --features cli --test apt real_apt_read_operations_when_configured
+        run: cargo test -p neotales-ospm-linux --features apt-cli --test apt_cli real_apt_read_operations_when_configured
 
       - name: Test the native shared-library boundary
         if: runner.os == 'Linux'
         run: |
-          cargo build -p neotales-ospm-apt-shim --features native
-          export NEOTALES_OSPM_APT_SHIM="$(pwd)/target/debug/libneotales_ospm_apt_shim.so"
-          cargo test -p neotales-ospm-apt --test ffi native_shim_when_configured
+          cargo build -p neotales-ospm-linux-shims --features apt-native
+          export NEOTALES_OSPM_APT_SHIM="$(pwd)/target/debug/libneotales_ospm_linux_shims.so"
+          cargo test -p neotales-ospm-linux --features apt-native --test apt_ffi native_shim_when_configured
 
       # `--all-targets` does not run doctests.
       - name: Doc tests

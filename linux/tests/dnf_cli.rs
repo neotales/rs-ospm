@@ -1,0 +1,124 @@
+//! Offline process integration tests for `neotales-ospm-dnf-cli`.
+#![cfg(feature = "dnf-cli")]
+#![cfg(unix)]
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use neotales_ospm_core::{
+    Install, InstallFile, IsInstalled, List, PackageName, QueryOptions, Remove, Search, Update,
+    UpdateSources,
+};
+use neotales_ospm_linux::dnf_cli::{Dnf, DnfError};
+
+static NEXT: AtomicU64 = AtomicU64::new(0);
+
+struct FakeBin {
+    dir: PathBuf,
+    exe: PathBuf,
+}
+
+impl FakeBin {
+    fn new(name: &str, stdout: &str, stderr: &str, code: i32) -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "ospm-dnf-{}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join(name);
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$0.args\"\ncat \"$0.stdout\"\ncat \"$0.stderr\" >&2\nexit {code}\n"
+        );
+        fs::write(&exe, script).unwrap();
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(dir.join(format!("{name}.stdout")), stdout).unwrap();
+        fs::write(dir.join(format!("{name}.stderr")), stderr).unwrap();
+        Self { dir, exe }
+    }
+
+    fn path(&self) -> &Path {
+        &self.exe
+    }
+
+    fn args(&self) -> Vec<String> {
+        fs::read_to_string(format!("{}.args", self.exe.display()))
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+}
+
+impl Drop for FakeBin {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn retry<T>(mut f: impl FnMut() -> Result<T, DnfError>) -> Result<T, DnfError> {
+    for attempt in 0..20 {
+        match f() {
+            Err(DnfError::Io(e)) if e.raw_os_error() == Some(26) && attempt < 19 => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            res => return res,
+        }
+    }
+    unreachable!()
+}
+
+#[test]
+fn dnf_operations_and_queries() {
+    let fake = FakeBin::new(
+        "dnf",
+        "Installed Packages\nripgrep.x86_64 14.1.0 @updates\n",
+        "",
+        0,
+    );
+    let dnf = Dnf::with_executable(fake.path()).with_assume_yes(true);
+    let pkg = PackageName::new("ripgrep").unwrap();
+
+    retry(|| dnf.install(&pkg)).unwrap();
+    assert_eq!(fake.args(), vec!["install", "-y", "ripgrep"]);
+
+    retry(|| dnf.update(&pkg)).unwrap();
+    assert_eq!(fake.args(), vec!["upgrade", "-y", "ripgrep"]);
+
+    retry(|| dnf.remove(&pkg)).unwrap();
+    assert_eq!(fake.args(), vec!["remove", "-y", "ripgrep"]);
+
+    retry(|| dnf.update_sources()).unwrap();
+    assert_eq!(fake.args(), vec!["makecache"]);
+
+    assert!(retry(|| dnf.is_installed(&pkg)).unwrap());
+    assert_eq!(fake.args(), vec!["list", "--installed", "ripgrep"]);
+    assert_eq!(
+        retry(|| dnf.list("", &QueryOptions::default()))
+            .unwrap()
+            .len(),
+        1
+    );
+
+    let hits = retry(|| dnf.search("ripgrep", &QueryOptions::default())).unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].name, "ripgrep.x86_64");
+    assert_eq!(fake.args(), vec!["search", "ripgrep"]);
+
+    assert!(matches!(
+        dnf.search("--exclude=bad", &QueryOptions::default()),
+        Err(DnfError::InvalidQuery)
+    ));
+
+    let rpm = fake.dir.join("sample.rpm");
+    fs::write(&rpm, b"rpm").unwrap();
+    retry(|| dnf.install_file(&rpm)).unwrap();
+    assert_eq!(fake.args()[..2], ["install", "-y"]);
+}

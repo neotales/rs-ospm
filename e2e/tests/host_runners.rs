@@ -31,10 +31,10 @@ fn windows_runner_chocolatey_and_winget_readonly() {
         return;
     }
 
-    use neotales_ospm_chocolatey_cli::Chocolatey;
     use neotales_ospm_core::{List, QueryOptions, Search};
-    use neotales_ospm_winget::{WingetComError, WingetNative};
-    use neotales_ospm_winget_cli::Winget;
+    use neotales_ospm_windows::chocolatey_cli::Chocolatey;
+    use neotales_ospm_windows::winget::{WingetComError, WingetNative};
+    use neotales_ospm_windows::winget_cli::Winget;
 
     match WingetNative::connect() {
         Ok(native) => {
@@ -83,7 +83,7 @@ fn macos_runner_optional_tools_readonly() {
     }
 
     use neotales_ospm_core::{List, QueryOptions};
-    use neotales_ospm_macports_cli::MacPorts;
+    use neotales_ospm_unix::macports_cli::MacPorts;
 
     if command_exists("port") {
         let port = MacPorts::new();

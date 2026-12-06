@@ -1,0 +1,54 @@
+[package]
+name = "neotales-ospm-lang-tools"
+description = "Feature-gated MIT programming-language tool CLI backends"
+version = "0.0.0-alpha.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT"
+authors = ["x0craft"]
+repository = "https://github.com/neotales/rs-ospm"
+readme = "README.md"
+categories = ["os"]
+
+[features]
+default = []
+all = [
+    "bun",
+    "cabal",
+    "cargo",
+    "composer",
+    "dotnet",
+    "gem",
+    "go",
+    "jbang",
+    "luarocks",
+    "mint",
+    "mix",
+    "pnpm",
+    "rv",
+    "uv",
+]
+bun = ["dep:serde_json"]
+cabal = []
+cargo = []
+composer = ["dep:serde", "dep:serde_json"]
+dotnet = []
+gem = []
+go = []
+jbang = []
+js = ["bun", "pnpm"]
+luarocks = []
+mint = []
+mix = []
+pnpm = ["dep:serde_json"]
+ruby = ["gem", "rv"]
+rv = ["dep:serde_json"]
+uv = []
+
+[dependencies]
+neotales-ospm-core = { path = "../core", version = "0.0.0-alpha.0" }
+serde = { version = "1", features = ["derive"], optional = true }
+serde_json = { version = "1", optional = true }
+
+[lints]
+workspace = true

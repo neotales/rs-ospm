@@ -1,0 +1,50 @@
+[package]
+name = "neotales-ospm-archives"
+description = "Feature-gated MIT crate for verified archive extraction, release selection, GitHub, GitLab, and Aqua recipes"
+version = "0.0.0-alpha.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT"
+authors = ["x0craft"]
+repository = "https://github.com/neotales/rs-ospm"
+readme = "README.md"
+categories = ["os"]
+
+[features]
+default = []
+all = ["aqua", "archive", "github", "gitlab", "release"]
+aqua = ["archive", "dep:regex", "dep:serde", "dep:serde-saphyr", "github", "release"]
+archive = [
+    "dep:bzip2",
+    "dep:flate2",
+    "dep:globset",
+    "dep:regex",
+    "dep:reqwest",
+    "dep:sha2",
+    "dep:tar",
+    "dep:tempfile",
+    "dep:xz2",
+    "dep:zip",
+]
+github = ["archive", "dep:serde", "dep:serde_json", "release", "reqwest/json"]
+gitlab = ["archive", "dep:serde", "dep:serde_json", "release", "reqwest/json"]
+release = []
+
+[dependencies]
+bzip2 = { version = "0.5", optional = true }
+flate2 = { version = "1", optional = true }
+globset = { version = "0.4", optional = true }
+neotales-ospm-core = { path = "../core", version = "0.0.0-alpha.0" }
+regex = { version = "1", optional = true }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"], optional = true }
+serde = { version = "1", features = ["derive"], optional = true }
+serde-saphyr = { version = "0.0.21", optional = true }
+serde_json = { version = "1", optional = true }
+sha2 = { version = "0.11", optional = true }
+tar = { version = "0.4", optional = true }
+tempfile = { version = "3", optional = true }
+xz2 = { version = "0.1", optional = true }
+zip = { version = "9.5.0", default-features = false, features = ["deflate"], optional = true }
+
+[lints]
+workspace = true

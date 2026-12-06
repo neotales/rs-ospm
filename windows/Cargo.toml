@@ -1,0 +1,46 @@
+[package]
+name = "neotales-ospm-windows"
+description = "Feature-gated MIT Windows package managers, COM API, and installer runners"
+version = "0.0.0-alpha.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT"
+authors = ["x0craft"]
+repository = "https://github.com/neotales/rs-ospm"
+readme = "README.md"
+categories = ["os"]
+
+[features]
+default = []
+all = [
+    "chocolatey-cli",
+    "installers-https",
+    "installers-local",
+    "scoop-cli",
+    "win-installer",
+    "winget-cli",
+    "winget-native",
+]
+chocolatey-cli = []
+installers-https = ["dep:reqwest", "dep:tempfile", "installers-local"]
+installers-local = ["dep:sha2", "dep:zip"]
+scoop-cli = []
+win-installer = ["installers-https"]
+winget-cli = []
+winget-native = ["dep:libloading"]
+
+[dependencies]
+neotales-ospm-core = { path = "../core", version = "0.0.0-alpha.0" }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"], optional = true }
+sha2 = { version = "0.11", optional = true }
+tempfile = { version = "3", optional = true }
+zip = { version = "9.5.0", default-features = false, features = ["deflate"], optional = true }
+
+[dev-dependencies]
+tempfile = "3"
+
+[target.'cfg(windows)'.dependencies]
+libloading = { version = "0.8", optional = true }
+
+[lints]
+workspace = true

@@ -28,7 +28,7 @@ jobs:
           python3 - <<'PY'
           import os, tomllib
           versions = []
-          for path in ("core/Cargo.toml", "apt/Cargo.toml", "apt-cli/Cargo.toml", "apt-shim/Cargo.toml", "pacman/Cargo.toml", "pacman-cli/Cargo.toml", "pacman-shim/Cargo.toml", "archive/Cargo.toml", "release/Cargo.toml", "github/Cargo.toml", "gitlab/Cargo.toml", "aqua/Cargo.toml", "go-tool/Cargo.toml", "cargo-tool/Cargo.toml", "pnpm/Cargo.toml"):
+          for path in ("core/Cargo.toml", "linux-shims/Cargo.toml", "linux/Cargo.toml", "windows/Cargo.toml", "unix/Cargo.toml", "lang-tools/Cargo.toml", "archives/Cargo.toml", "ospm/Cargo.toml"):
               with open(path, "rb") as f:
                   versions.append(tomllib.load(f)["package"]["version"])
           if len(set(versions)) != 1 or os.environ["TAG"] != "v" + versions[0]:
@@ -87,17 +87,10 @@ jobs:
             return 1
           }
           publish_crate neotales-ospm-core
-          publish_crate neotales-ospm-apt-shim
-          publish_crate neotales-ospm-apt
-          publish_crate neotales-ospm-apt-cli
-          publish_crate neotales-ospm-pacman-shim
-          publish_crate neotales-ospm-pacman
-          publish_crate neotales-ospm-pacman-cli
-          publish_crate neotales-ospm-archive
-          publish_crate neotales-ospm-release
-          publish_crate neotales-ospm-github
-          publish_crate neotales-ospm-gitlab
-          publish_crate neotales-ospm-aqua
-          publish_crate neotales-ospm-go-cli
-          publish_crate neotales-ospm-cargo-cli
-          publish_crate neotales-ospm-pnpm-cli
+          publish_crate neotales-ospm-linux-shims
+          publish_crate neotales-ospm-linux
+          publish_crate neotales-ospm-windows
+          publish_crate neotales-ospm-unix
+          publish_crate neotales-ospm-lang-tools
+          publish_crate neotales-ospm-archives
+          publish_crate neotales-ospm

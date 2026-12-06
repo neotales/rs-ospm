@@ -4,18 +4,18 @@
 
 mod common;
 
-use neotales_ospm_cabal_cli::Cabal;
-use neotales_ospm_composer_cli::{Composer, ComposerPackage};
 use neotales_ospm_core::{
     Install, IsInstalled, List, PackageName, QueryOptions, Remove, Search, Update, UpdateSources,
 };
-use neotales_ospm_dotnet_tool::{DotnetTool, DotnetToolScope};
-use neotales_ospm_gem_cli::Gem;
-use neotales_ospm_jbang_cli::{Jbang, JbangAppRef};
-use neotales_ospm_luarocks_cli::LuaRocks;
-use neotales_ospm_mix_escript::MixEscript;
-use neotales_ospm_rv_tool::RvTool;
-use neotales_ospm_uv_tool::UvTool;
+use neotales_ospm_lang_tools::cabal::Cabal;
+use neotales_ospm_lang_tools::composer::{Composer, ComposerPackage};
+use neotales_ospm_lang_tools::dotnet::{DotnetTool, DotnetToolScope};
+use neotales_ospm_lang_tools::gem::Gem;
+use neotales_ospm_lang_tools::jbang::{Jbang, JbangAppRef};
+use neotales_ospm_lang_tools::luarocks::LuaRocks;
+use neotales_ospm_lang_tools::mix::MixEscript;
+use neotales_ospm_lang_tools::rv::RvTool;
+use neotales_ospm_lang_tools::uv::UvTool;
 
 #[test]
 fn uv_tool_container_lifecycle() {

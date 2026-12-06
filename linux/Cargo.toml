@@ -1,0 +1,47 @@
+[package]
+name = "neotales-ospm-linux"
+description = "Feature-gated MIT Linux package manager CLI backends and dynamic LGPL shim clients"
+version = "0.0.0-alpha.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT"
+authors = ["x0craft"]
+repository = "https://github.com/neotales/rs-ospm"
+readme = "README.md"
+categories = ["os"]
+
+[features]
+default = []
+all = [
+    "apt-cli",
+    "apt-native",
+    "aur",
+    "dnf-cli",
+    "flatpak-cli",
+    "flatpak-native",
+    "pacman-cli",
+    "pacman-native",
+    "rpm-native",
+    "yum-cli",
+]
+all-cli = ["apt-cli", "dnf-cli", "flatpak-cli", "pacman-cli", "yum-cli"]
+apt-cli = []
+apt-native = ["dep:libloading"]
+aur = ["dep:reqwest", "dep:serde", "dep:serde_json"]
+dnf-cli = []
+flatpak-cli = []
+flatpak-native = ["dep:libloading"]
+pacman-cli = []
+pacman-native = ["dep:libloading"]
+rpm-native = ["dep:libloading"]
+yum-cli = []
+
+[dependencies]
+libloading = { version = "0.8", optional = true }
+neotales-ospm-core = { path = "../core", version = "0.0.0-alpha.0" }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"], optional = true }
+serde = { version = "1", features = ["derive"], optional = true }
+serde_json = { version = "1", optional = true }
+
+[lints]
+workspace = true

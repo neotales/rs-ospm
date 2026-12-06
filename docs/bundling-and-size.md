@@ -1,32 +1,25 @@
 # Bundling, Feature Gating, and Binary Size Guide
 
-`rs-ospm` organizes its crates into four dependency-weight tiers so downstream CLIs and
-libraries only link the crates they enable.
+`rs-ospm` consolidates its publishable surface into **8 crates** (7 MIT + 1 LGPL shim
+crate), all defaulting to `default = []` so callers only compile and link the exact
+modules and dependency trees they enable.
 
 ## Dependency Weight Tiers
 
-| Tier | Crates | Extra Crates Pulled | Binary Size Impact |
+| Tier | Feature Modules | Extra Crates Pulled | Binary Size Impact |
 | --- | --- | --- | --- |
-| **Tier 0 (`core` only)** | `core`, `dnf-cli`, `yum-cli`, `flatpak-cli`, `scoop-cli`, `chocolatey-cli`, `winget-cli`, `freebsd-ports`, `macports-cli`, `cargo-tool`, `go-tool`, `dotnet-tool`, `gem-cli`, `mint-cli`, `jbang-cli`, `mix-escript`, `cabal-cli`, `luarocks-cli` | None (pure `std::process`) | Negligible (~few KB per backend) |
-| **Tier 0.5 (`+ serde_json`)** | `pnpm`, `uv-tool`, `rv-tool`, `composer-cli` | `serde` / `serde_json` | Tiny (~50-100 KB shared across workspace) |
-| **Tier 1 (`+ libloading` FFI)** | `winget`, `apt`, `pacman`, `rpm`, `flatpak` | `libloading` (`0.8`) only; `winget` loads `ole32.dll`/`combase.dll` on Windows with no `windows-rs` metadata crate | Minimal (~15 KB vs several MB for full WinRT bindings) |
-| **Tier 2 (`+ zip/tar/compression`)** | `archive`, `win-installer` (local portable) | `zip`, `tar`, `flate2`, `xz2`, `bzip2`, `sha2` | Moderate (C `liblzma`/`bzip2` in `archive`; `win-installer` uses pure-Rust `zip` + `sha2`) |
-| **Tier 3 (`+ HTTPS / rustls`)** | `github`, `gitlab`, `aqua`, `aur`, `archive`, `win-installer` | `reqwest` (`rustls-tls`), `rustls`, `tokio` | Largest stack (~2-4 MB stripped); shared once across all enabled HTTP crates |
+| **Tier 0 (`core` only)** | CLI backends in `linux` (`*-cli`), `windows` (`*-cli`), `unix` (`macports-cli`, `freebsd-ports`), `lang-tools` (`cabal`, `cargo`, `dotnet`, `gem`, `go`, `jbang`, `luarocks`, `mint`, `mix`, `uv`), `archives::release` | None (`std::process`) | Negligible (~few KB per module; LTO strips unreferenced functions) |
+| **Tier 0.5 (`+ serde_json`)** | `unix::brew`, `lang-tools` (`bun`, `composer`, `pnpm`, `rv`) | `serde` / `serde_json` | Tiny (~50–100 KB shared across workspace) |
+| **Tier 1 (`+ libloading` FFI)** | `windows::winget-native` (`cfg(windows)` `ole32`/`combase`), `linux::*-native` (`apt`, `pacman`, `rpm`, `flatpak`) | `libloading` (`0.8`) only — no `windows-rs` metadata crate | Minimal (~15 KB vs several MB for full WinRT bindings) |
+| **Tier 2 (`+ zip` / `sha2`)** | `windows::installers-local` (MSI `/a` admin extract, MSIX/AppX OPC ZIP extract, Squirrel `.nupkg`, NSIS, Inno, WiX Burn) | Pure-Rust `zip`, `sha2`, `tempfile` (zero HTTP/TLS) | Small–Moderate (~150 KB) |
+| **Tier 3 (`+ HTTPS / rustls / C tar`)** | `windows::installers-https`, `linux::aur`, `archives::{archive,github,gitlab,aqua}` | `reqwest` (`rustls-tls`), `rustls`, `tar`, `flate2`, `xz2`, `bzip2`, `serde-saphyr` | Largest stack (~2–4 MB stripped, shared once across workspace) |
 
-## Feature-Gated Bundle Crates
+## Usage
 
-Downstream workspaces can depend on umbrella crates with `default = []` and opt into exact
-features so Rust/LLVM LTO strips everything disabled:
-
-- `neotales-ospm-lang-tools` (`bundles/lang-tools/`)
-- `neotales-ospm-linux` (`bundles/linux/`)
-- `neotales-ospm-windows` (`bundles/windows/`)
-- `neotales-ospm-macos` (`bundles/macos/`)
-- `neotales-ospm-archives` (`bundles/archives/`)
-
-## LGPL Shim Separation
-
-`apt-shim`, `pacman-shim`, `rpm-shim`, and `flatpak-shim` are intentionally excluded from
-every MIT bundle crate (`bundles/*`). Build those `cdylib` shims separately if shipping native
-queries, and load them dynamically at runtime via the MIT client crates (`apt`, `pacman`,
-`rpm`, `flatpak`).
+- Depend on **`neotales-ospm`** for a single entry point (e.g. `features = ["lang-tools"]`),
+  or depend directly on **`neotales-ospm-linux`**, **`neotales-ospm-windows`**,
+  **`neotales-ospm-unix`**, **`neotales-ospm-lang-tools`**, or **`neotales-ospm-archives`**
+  with fine-grained features (`features = ["uv", "cargo"]` or `features = ["installers-local"]`).
+- **`neotales-ospm-linux-shims`** (`LGPL-2.1-or-later`) is strictly separated from `neotales-ospm`
+  and `neotales-ospm-linux`; compile it as a standalone `cdylib` (`--features all-dynamic`
+  or `all`) and load it dynamically at runtime via `neotales-ospm-linux::{apt,pacman,rpm,flatpak}`.

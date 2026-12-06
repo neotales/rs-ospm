@@ -1,0 +1,98 @@
+//! Offline process integration tests for `neotales-ospm-chocolatey-cli`.
+#![cfg(feature = "chocolatey-cli")]
+#![cfg(unix)]
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use neotales_ospm_core::{
+    Install, IsInstalled, List, PackageName, QueryOptions, Remove, Search, Update,
+};
+use neotales_ospm_windows::chocolatey_cli::{Chocolatey, ChocolateyError};
+
+static NEXT: AtomicU64 = AtomicU64::new(0);
+
+struct FakeBin {
+    dir: PathBuf,
+    exe: PathBuf,
+}
+
+impl FakeBin {
+    fn new(stdout: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "ospm-choco-{}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("choco");
+        let script = "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$0.args\"\ncat \"$0.stdout\"\nexit 0\n";
+        fs::write(&exe, script).unwrap();
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(dir.join("choco.stdout"), stdout).unwrap();
+        Self { dir, exe }
+    }
+
+    fn path(&self) -> &Path {
+        &self.exe
+    }
+
+    fn args(&self) -> Vec<String> {
+        fs::read_to_string(format!("{}.args", self.exe.display()))
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+}
+
+impl Drop for FakeBin {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn retry<T>(mut f: impl FnMut() -> Result<T, ChocolateyError>) -> Result<T, ChocolateyError> {
+    for attempt in 0..20 {
+        match f() {
+            Err(ChocolateyError::Io(e)) if e.raw_os_error() == Some(26) && attempt < 19 => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            res => return res,
+        }
+    }
+    unreachable!()
+}
+
+#[test]
+fn chocolatey_v2_operations_and_pipe_parsing() {
+    let fake = FakeBin::new("ripgrep|14.1.0\ngit|2.45.0\n");
+    let choco = Chocolatey::with_executable(fake.path()).with_assume_yes(true);
+    let pkg = PackageName::new("ripgrep").unwrap();
+
+    retry(|| choco.install(&pkg)).unwrap();
+    assert_eq!(fake.args(), vec!["install", "ripgrep", "-y"]);
+
+    retry(|| choco.update(&pkg)).unwrap();
+    assert_eq!(fake.args(), vec!["upgrade", "ripgrep", "-y"]);
+
+    retry(|| choco.remove(&pkg)).unwrap();
+    assert_eq!(fake.args(), vec!["uninstall", "ripgrep", "-y"]);
+
+    let listed = retry(|| choco.list("", &QueryOptions::default())).unwrap();
+    assert_eq!(fake.args(), vec!["list", "-r"]);
+    assert!(!fake.args().contains(&"--local-only".to_owned()));
+    assert_eq!(listed.len(), 2);
+    assert_eq!(listed[0].version, "14.1.0");
+
+    assert!(retry(|| choco.is_installed(&pkg)).unwrap());
+    let hits = retry(|| choco.search("ripgrep", &QueryOptions::default())).unwrap();
+    assert_eq!(hits.len(), 1);
+}

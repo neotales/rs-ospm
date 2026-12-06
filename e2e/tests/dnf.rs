@@ -7,7 +7,7 @@ mod common;
 use neotales_ospm_core::{
     Install, IsInstalled, List, PackageName, QueryOptions, Remove, Search, UpdateSources,
 };
-use neotales_ospm_dnf_cli::Dnf;
+use neotales_ospm_linux::dnf_cli::Dnf;
 
 const DNF_IMAGE: &str = "fedora";
 const DNF_TAG: &str = "41";
