@@ -4,11 +4,15 @@
 //! flat portable package names, so [`MintPackage`] is used for installation.
 use std::collections::BTreeMap;
 use std::error::Error;
+use std::ffi::OsStr;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Output, Stdio};
+use std::process::{ExitStatus, Stdio};
 
+use neotales_exec::{Command, Output};
 use neotales_ospm_core::{Package, PackageName};
+
+use crate::exec_err_to_io;
 
 /// Validated Mint repository package reference (`owner/repo[@version]`).
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -154,25 +158,53 @@ impl Mint {
 
     /// Installs `package` (`mint install <owner/repo[@ver]>`).
     pub fn install(&self, package: &MintPackage) -> Result<(), MintError> {
+        self.install_with_flags(package, std::iter::empty::<&OsStr>())
+    }
+
+    /// Installs `package` with extra CLI flags.
+    pub fn install_with_flags<I, S>(&self, package: &MintPackage, flags: I) -> Result<(), MintError>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
         let output = self
             .command()
-            .args(["install", package.as_str()])
+            .arg("install")
+            .args(flags)
+            .arg(package.as_str())
             .stdin(Stdio::inherit())
             .stdout(Stdio::inherit())
-            .output()
-            .map_err(MintError::Io)?;
+            .stderr(Stdio::piped())
+            .exec()
+            .map_err(|err| MintError::Io(exec_err_to_io(err)))?;
         check(output)
     }
 
     /// Uninstalls a package by name (`mint uninstall <name>`).
     pub fn uninstall(&self, package: &PackageName) -> Result<(), MintError> {
+        self.uninstall_with_flags(package, std::iter::empty::<&OsStr>())
+    }
+
+    /// Uninstalls a package by name with extra CLI flags.
+    pub fn uninstall_with_flags<I, S>(
+        &self,
+        package: &PackageName,
+        flags: I,
+    ) -> Result<(), MintError>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
         let output = self
             .command()
-            .args(["uninstall", package.as_str()])
+            .arg("uninstall")
+            .args(flags)
+            .arg(package.as_str())
             .stdin(Stdio::inherit())
             .stdout(Stdio::inherit())
-            .output()
-            .map_err(MintError::Io)?;
+            .stderr(Stdio::piped())
+            .exec()
+            .map_err(|err| MintError::Io(exec_err_to_io(err)))?;
         check(output)
     }
 
@@ -184,7 +216,7 @@ impl Mint {
             .env("LC_ALL", "C")
             .stdin(Stdio::null())
             .output()
-            .map_err(MintError::Io)?;
+            .map_err(|err| MintError::Io(exec_err_to_io(err)))?;
         let stdout = check_capture(output)?;
         Ok(parse_mint_list(&stdout))
     }

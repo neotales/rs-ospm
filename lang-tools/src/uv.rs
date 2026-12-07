@@ -7,11 +7,14 @@ use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Output, Stdio};
+use std::process::{ExitStatus, Stdio};
 
+use neotales_exec::{Command, Output};
 use neotales_ospm_core::{
-    Install, IsInstalled, List, Package, PackageName, QueryOptions, Remove, Update,
+    ActionOptions, Install, IsInstalled, List, Package, PackageName, QueryOptions, Remove, Update,
 };
+
+use crate::exec_err_to_io;
 
 /// Failure while invoking `uv tool`.
 #[derive(Debug)]
@@ -102,44 +105,73 @@ impl UvTool {
 
     /// Installs a Python CLI tool pinned to `version` (`uv tool install <pkg>==<version>`).
     pub fn install_version(&self, package: &PackageName, version: &str) -> Result<(), UvError> {
-        validate_version(version)?;
-        let spec = format!("{}=={}", package.as_str(), version);
-        self.run_tool(&["install", &spec])
+        let options = ActionOptions::new().with_version(version);
+        self.install_with_options(package, &options)
     }
 
-    fn run_tool(&self, args: &[&str]) -> Result<(), UvError> {
-        let mut cmd = self.command();
-        cmd.arg("tool").args(args);
-        check(
-            cmd.stdin(Stdio::inherit())
-                .stdout(Stdio::inherit())
-                .output()
-                .map_err(UvError::Io)?,
-        )
+    fn run_tool(&self, subcommand: &str, flags: &[String], target: &str) -> Result<(), UvError> {
+        let output = self
+            .command()
+            .args(["tool", subcommand])
+            .args(flags)
+            .arg(target)
+            .stdin(Stdio::inherit())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::piped())
+            .exec()
+            .map_err(|err| UvError::Io(exec_err_to_io(err)))?;
+        check(output)
     }
 }
 
 impl Install for UvTool {
     type Error = UvError;
 
-    fn install(&self, package: &PackageName) -> Result<(), Self::Error> {
-        self.run_tool(&["install", package.as_str()])
+    fn install_with_options(
+        &self,
+        package: &PackageName,
+        options: &ActionOptions,
+    ) -> Result<(), Self::Error> {
+        if let Some(key) = options.extra.keys().next() {
+            return Err(UvError::UnsupportedOption(key.clone()));
+        }
+        let spec = if let Some(version) = &options.version {
+            validate_version(version)?;
+            format!("{}=={version}", package.as_str())
+        } else {
+            package.as_str().to_owned()
+        };
+        self.run_tool("install", &options.flags, &spec)
     }
 }
 
 impl Remove for UvTool {
     type Error = UvError;
 
-    fn remove(&self, package: &PackageName) -> Result<(), Self::Error> {
-        self.run_tool(&["uninstall", package.as_str()])
+    fn remove_with_options(
+        &self,
+        package: &PackageName,
+        options: &ActionOptions,
+    ) -> Result<(), Self::Error> {
+        if let Some(key) = options.extra.keys().next() {
+            return Err(UvError::UnsupportedOption(key.clone()));
+        }
+        self.run_tool("uninstall", &options.flags, package.as_str())
     }
 }
 
 impl Update for UvTool {
     type Error = UvError;
 
-    fn update(&self, package: &PackageName) -> Result<(), Self::Error> {
-        self.run_tool(&["upgrade", package.as_str()])
+    fn update_with_options(
+        &self,
+        package: &PackageName,
+        options: &ActionOptions,
+    ) -> Result<(), Self::Error> {
+        if let Some(key) = options.extra.keys().next() {
+            return Err(UvError::UnsupportedOption(key.clone()));
+        }
+        self.run_tool("upgrade", &options.flags, package.as_str())
     }
 }
 
@@ -154,11 +186,12 @@ impl List for UvTool {
         let output = self
             .command()
             .args(["tool", "list"])
+            .args(&options.flags)
             .env("NO_COLOR", "1")
             .env("LC_ALL", "C")
             .stdin(Stdio::null())
             .output()
-            .map_err(UvError::Io)?;
+            .map_err(|err| UvError::Io(exec_err_to_io(err)))?;
         let stdout = check_capture(output)?;
         Ok(parse_uv_tool_list(
             &stdout,

@@ -3,11 +3,15 @@ use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Output, Stdio};
+use std::process::{ExitStatus, Stdio};
 
+use neotales_exec::{Command, Output};
 use neotales_ospm_core::{
-    Install, IsInstalled, List, Package, PackageName, QueryOptions, Remove, Search, Update,
+    ActionOptions, Install, IsInstalled, List, Package, PackageName, QueryOptions, Remove, Search,
+    Update,
 };
+
+use crate::exec_err_to_io;
 
 /// Failure while invoking Chocolatey.
 #[derive(Debug)]
@@ -94,27 +98,36 @@ impl Chocolatey {
         Command::new(&self.executable)
     }
 
-    fn run_pkg_op(&self, verb: &str, package: &PackageName) -> Result<(), ChocolateyError> {
-        let mut cmd = self.command();
-        cmd.arg(verb).arg(package.as_str());
+    fn run_pkg_op(
+        &self,
+        verb: &str,
+        package: &PackageName,
+        options: &ActionOptions,
+    ) -> Result<(), ChocolateyError> {
+        reject_action_extra(options)?;
+        let mut cmd = self.command().arg(verb).arg(package.as_str());
         if self.assume_yes {
-            cmd.arg("-y");
+            cmd = cmd.arg("-y");
         }
+        cmd = cmd
+            .args(&options.flags)
+            .stdin(Stdio::inherit())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::piped());
         check(
-            cmd.stdin(Stdio::inherit())
-                .stdout(Stdio::inherit())
-                .output()
-                .map_err(ChocolateyError::Io)?,
+            cmd.exec()
+                .map_err(|err| ChocolateyError::Io(exec_err_to_io(err)))?,
         )
     }
 
-    fn text_output(&self, args: &[&str]) -> Result<String, ChocolateyError> {
+    fn text_output(&self, args: &[&str], flags: &[String]) -> Result<String, ChocolateyError> {
         let output = self
             .command()
             .args(args)
+            .args(flags)
             .stdin(Stdio::null())
             .output()
-            .map_err(ChocolateyError::Io)?;
+            .map_err(|err| ChocolateyError::Io(exec_err_to_io(err)))?;
         check_capture(output)
     }
 }
@@ -122,24 +135,36 @@ impl Chocolatey {
 impl Install for Chocolatey {
     type Error = ChocolateyError;
 
-    fn install(&self, package: &PackageName) -> Result<(), Self::Error> {
-        self.run_pkg_op("install", package)
+    fn install_with_options(
+        &self,
+        package: &PackageName,
+        options: &ActionOptions,
+    ) -> Result<(), Self::Error> {
+        self.run_pkg_op("install", package, options)
     }
 }
 
 impl Remove for Chocolatey {
     type Error = ChocolateyError;
 
-    fn remove(&self, package: &PackageName) -> Result<(), Self::Error> {
-        self.run_pkg_op("uninstall", package)
+    fn remove_with_options(
+        &self,
+        package: &PackageName,
+        options: &ActionOptions,
+    ) -> Result<(), Self::Error> {
+        self.run_pkg_op("uninstall", package, options)
     }
 }
 
 impl Update for Chocolatey {
     type Error = ChocolateyError;
 
-    fn update(&self, package: &PackageName) -> Result<(), Self::Error> {
-        self.run_pkg_op("upgrade", package)
+    fn update_with_options(
+        &self,
+        package: &PackageName,
+        options: &ActionOptions,
+    ) -> Result<(), Self::Error> {
+        self.run_pkg_op("upgrade", package, options)
     }
 }
 
@@ -154,7 +179,7 @@ impl List for Chocolatey {
         if !query.is_empty() {
             args.push(query);
         }
-        let stdout = self.text_output(&args)?;
+        let stdout = self.text_output(&args, &options.flags)?;
         Ok(parse_pipe_delimited(
             &stdout,
             query,
@@ -180,7 +205,7 @@ impl Search for Chocolatey {
     fn search(&self, query: &str, options: &QueryOptions) -> Result<Vec<Package>, Self::Error> {
         reject_extra(options)?;
         validate_query(query, false)?;
-        let stdout = self.text_output(&["search", "-r", query])?;
+        let stdout = self.text_output(&["search", "-r", query], &options.flags)?;
         Ok(parse_pipe_delimited(
             &stdout,
             query,
@@ -190,6 +215,13 @@ impl Search for Chocolatey {
 }
 
 fn reject_extra(options: &QueryOptions) -> Result<(), ChocolateyError> {
+    if let Some(key) = options.extra.keys().next() {
+        return Err(ChocolateyError::UnsupportedOption(key.clone()));
+    }
+    Ok(())
+}
+
+fn reject_action_extra(options: &ActionOptions) -> Result<(), ChocolateyError> {
     if let Some(key) = options.extra.keys().next() {
         return Err(ChocolateyError::UnsupportedOption(key.clone()));
     }

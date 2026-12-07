@@ -29,3 +29,20 @@ pub mod rpm;
 #[cfg(feature = "yum-cli")]
 #[forbid(unsafe_code)]
 pub mod yum_cli;
+
+#[cfg(any(
+    feature = "apt-cli",
+    feature = "aur",
+    feature = "dnf-cli",
+    feature = "flatpak-cli",
+    feature = "pacman-cli",
+    feature = "yum-cli"
+))]
+pub(crate) fn exec_err_to_io(err: neotales_exec::Error) -> std::io::Error {
+    match err {
+        neotales_exec::Error::Spawn { source, .. } | neotales_exec::Error::Wait { source, .. } => {
+            source
+        }
+        other => std::io::Error::other(other),
+    }
+}

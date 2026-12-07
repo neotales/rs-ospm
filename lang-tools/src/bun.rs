@@ -11,13 +11,17 @@
 //! scope argument, so a caller could not tell whether a call touched a global
 //! package directory or one project's manifest.
 use std::error::Error;
+use std::ffi::OsStr;
 use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Stdio};
+use std::process::{ExitStatus, Stdio};
 
+use neotales_exec::Command;
 use serde_json::Value;
+
+use crate::exec_err_to_io;
 
 /// A Bun executable invoked as an external process.
 ///
@@ -127,55 +131,66 @@ impl Bun {
     pub fn project_command(&self) -> Command {
         let mut command = self.command();
         if let Some(directory) = &self.project_directory {
-            command.current_dir(directory);
+            command = command.current_dir(directory);
         }
         command
     }
 
     /// Adds or updates a global package.
-    ///
-    /// Runs `bun add --global` with the package argument. When the spec carries
-    /// an exact version, `--exact` is also passed so the global manifest keeps
-    /// that version instead of a range. Bun resolves the global location from
-    /// the process environment. The process receives no interactive standard
-    /// input.
     pub fn add_global(&self, package: &PackageSpec) -> Result<(), BunError> {
-        let mut command = self.command();
-        command.arg("add").arg("--global");
-        push_exactness(&mut command, package);
-        command.arg(package.argument());
-        run(&mut command)
+        self.add_global_with_flags(package, std::iter::empty::<&OsStr>())
+    }
+
+    /// Adds or updates a global package, passing additional CLI flags before the package spec.
+    pub fn add_global_with_flags<I, S>(
+        &self,
+        package: &PackageSpec,
+        flags: I,
+    ) -> Result<(), BunError>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        let mut command = self.command().args(["add", "--global"]);
+        command = with_exactness(command, package)
+            .args(flags)
+            .arg(package.argument());
+        run(command)
     }
 
     /// Removes a global package.
-    ///
-    /// Runs `bun remove --global` with the package name. The command removes
-    /// the package from Bun's global manifest and its global installation.
     pub fn remove_global(&self, package: &PackageName) -> Result<(), BunError> {
-        let mut command = self.command();
-        command.arg("remove").arg("--global").arg(package.as_str());
-        run(&mut command)
+        self.remove_global_with_flags(package, std::iter::empty::<&OsStr>())
+    }
+
+    /// Removes a global package with additional CLI flags.
+    pub fn remove_global_with_flags<I, S>(
+        &self,
+        package: &PackageName,
+        flags: I,
+    ) -> Result<(), BunError>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        let command = self
+            .command()
+            .args(["remove", "--global"])
+            .args(flags)
+            .arg(package.as_str());
+        run(command)
     }
 
     /// Reads the dependency sections of Bun's global manifest.
-    ///
-    /// Without [`with_global_directory`], the manifest is read with
-    /// `bun pm pkg get --global` and Bun resolves the global location. With a
-    /// configured directory, that directory's `package.json` is read instead.
-    /// The returned values are the specs recorded in the manifest, not resolved
-    /// installed versions. A missing explicit directory or manifest is an
-    /// error. Without an explicit directory, a failed Bun command is returned
-    /// as an error, including when Bun reports a missing manifest.
-    ///
-    /// [`with_global_directory`]: Bun::with_global_directory
     pub fn list_global(&self) -> Result<DeclaredDependencies, BunError> {
         let Some(directory) = &self.global_directory else {
             return self.list_global_with_bun();
         };
         match path_kind(directory)? {
-            PathKind::Missing => return Err(BunError::DirectoryInvalid(directory.clone())),
+            PathKind::Missing | PathKind::Other => {
+                return Err(BunError::DirectoryInvalid(directory.clone()));
+            }
             PathKind::Directory => {}
-            PathKind::Other => return Err(BunError::DirectoryInvalid(directory.clone())),
         }
         let manifest = directory.join("package.json");
         match manifest_kind(&manifest)? {
@@ -186,54 +201,71 @@ impl Bun {
     }
 
     /// Adds a dependency to the configured project.
-    ///
-    /// Runs `bun add` in the configured project directory with the selected
-    /// section flag. [`DependencySection::Regular`] passes `--save-prod`, so an
-    /// existing development dependency moves to `dependencies` instead of
-    /// staying where it was. An exact version also passes `--exact`. The
-    /// process receives no interactive standard input.
     pub fn add_project(
         &self,
         package: &PackageSpec,
         section: DependencySection,
     ) -> Result<(), BunError> {
-        let mut command = self.project_command();
-        command.arg("add").arg(section.flag());
-        push_exactness(&mut command, package);
-        command.arg(package.argument());
-        run(&mut command)
+        self.add_project_with_flags(package, section, std::iter::empty::<&OsStr>())
+    }
+
+    /// Adds a dependency to the configured project with additional CLI flags.
+    pub fn add_project_with_flags<I, S>(
+        &self,
+        package: &PackageSpec,
+        section: DependencySection,
+        flags: I,
+    ) -> Result<(), BunError>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        let mut command = self.project_command().args(["add", section.flag()]);
+        command = with_exactness(command, package)
+            .args(flags)
+            .arg(package.argument());
+        run(command)
     }
 
     /// Removes a dependency from the configured project.
-    ///
-    /// Runs `bun remove` in the configured project directory. Without a section
-    /// flag Bun removes the package from every manifest section that contains
-    /// it.
     pub fn remove_project(&self, package: &PackageName) -> Result<(), BunError> {
-        let mut command = self.project_command();
-        command.arg("remove").arg(package.as_str());
-        run(&mut command)
+        self.remove_project_with_flags(package, std::iter::empty::<&OsStr>())
+    }
+
+    /// Removes a dependency from the configured project with additional CLI flags.
+    pub fn remove_project_with_flags<I, S>(
+        &self,
+        package: &PackageName,
+        flags: I,
+    ) -> Result<(), BunError>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        let command = self
+            .project_command()
+            .arg("remove")
+            .args(flags)
+            .arg(package.as_str());
+        run(command)
     }
 
     /// Installs the dependencies declared by the configured project.
-    ///
-    /// Runs `bun install` in the configured project directory. When the
-    /// directory belongs to a workspace, Bun selects the enclosing workspace;
-    /// this backend cannot force the install to stay in one project. The
-    /// process receives no interactive standard input.
     pub fn install_project(&self) -> Result<(), BunError> {
-        let mut command = self.project_command();
-        command.arg("install");
-        run(&mut command)
+        self.install_project_with_flags(std::iter::empty::<&OsStr>())
+    }
+
+    /// Installs the dependencies declared by the configured project with additional CLI flags.
+    pub fn install_project_with_flags<I, S>(&self, flags: I) -> Result<(), BunError>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        let command = self.project_command().arg("install").args(flags);
+        run(command)
     }
 
     /// Reads the dependency sections of the configured project's manifest.
-    ///
-    /// The manifest is read with `bun pm pkg get`. The returned values are the
-    /// specs declared in the manifest, not resolved installed versions. The
-    /// project directory defaults to the caller's working directory. A missing
-    /// project directory or `package.json` is an error, unlike a missing global
-    /// manifest.
     pub fn list_project(&self) -> Result<DeclaredDependencies, BunError> {
         let directory = match &self.project_directory {
             Some(directory) => directory.clone(),
@@ -257,20 +289,22 @@ impl Bun {
         &self,
         directory: &Path,
     ) -> Result<DeclaredDependencies, BunError> {
-        let mut command = self.command();
-        command.args(["pm", "pkg", "get"]);
-        command.arg("--cwd").arg(directory);
-        let value = run_json(&mut command)?;
+        let command = self
+            .command()
+            .args(["pm", "pkg", "get"])
+            .arg("--cwd")
+            .arg(directory);
+        let value = run_json(command)?;
         parse_declared_dependencies(&value)
     }
 
     fn list_global_with_bun(&self) -> Result<DeclaredDependencies, BunError> {
-        let mut command = self.command();
-        command.args(["pm", "pkg", "get", "--global"]);
-        let output = command
+        let output = self
+            .command()
+            .args(["pm", "pkg", "get", "--global"])
             .stdin(Stdio::null())
             .output()
-            .map_err(BunError::Io)?;
+            .map_err(|err| BunError::Io(exec_err_to_io(err)))?;
         if output.status.success() {
             let value =
                 serde_json::from_slice(&output.stdout).map_err(|_| BunError::InvalidOutput)?;
@@ -283,25 +317,27 @@ impl Bun {
     }
 }
 
-fn push_exactness(command: &mut Command, package: &PackageSpec) {
+fn with_exactness(command: Command, package: &PackageSpec) -> Command {
     if package.version().is_some() {
-        command.arg("--exact");
+        command.arg("--exact")
+    } else {
+        command
     }
 }
 
-fn run(command: &mut Command) -> Result<(), BunError> {
+fn run(command: Command) -> Result<(), BunError> {
     let output = command
         .stdin(Stdio::null())
         .output()
-        .map_err(BunError::Io)?;
+        .map_err(|err| BunError::Io(exec_err_to_io(err)))?;
     check_status(output.status, output.stderr)
 }
 
-fn run_json(command: &mut Command) -> Result<Value, BunError> {
+fn run_json(command: Command) -> Result<Value, BunError> {
     let output = command
         .stdin(Stdio::null())
         .output()
-        .map_err(BunError::Io)?;
+        .map_err(|err| BunError::Io(exec_err_to_io(err)))?;
     check_status(output.status, output.stderr)?;
     serde_json::from_slice(&output.stdout).map_err(|_| BunError::InvalidOutput)
 }

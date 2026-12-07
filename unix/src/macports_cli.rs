@@ -3,12 +3,15 @@ use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Output, Stdio};
+use std::process::{ExitStatus, Stdio};
 
+use neotales_exec::{Command, Output};
 use neotales_ospm_core::{
-    Install, IsInstalled, List, Package, PackageName, QueryOptions, Remove, Search, Update,
-    UpdateSources,
+    ActionOptions, Install, IsInstalled, List, Package, PackageName, QueryOptions, Remove, Search,
+    Update, UpdateSources,
 };
+
+use crate::exec_err_to_io;
 
 /// Failure while invoking MacPorts.
 #[derive(Debug)]
@@ -87,25 +90,35 @@ impl MacPorts {
         Command::new(&self.executable)
     }
 
-    fn run_pkg(&self, verb: &str, package: &PackageName) -> Result<(), MacPortsError> {
+    fn run_pkg(
+        &self,
+        verb: &str,
+        package: &PackageName,
+        options: &ActionOptions,
+    ) -> Result<(), MacPortsError> {
+        reject_action_extra(options)?;
         let output = self
             .command()
-            .args([verb, "--", package.as_str()])
+            .arg(verb)
+            .args(&options.flags)
+            .args(["--", package.as_str()])
             .stdin(Stdio::inherit())
             .stdout(Stdio::inherit())
-            .output()
-            .map_err(MacPortsError::Io)?;
+            .stderr(Stdio::piped())
+            .exec()
+            .map_err(|err| MacPortsError::Io(exec_err_to_io(err)))?;
         check(output)
     }
 
-    fn text_output(&self, args: &[&str]) -> Result<String, MacPortsError> {
+    fn text_output(&self, args: &[&str], flags: &[String]) -> Result<String, MacPortsError> {
         let output = self
             .command()
             .args(args)
+            .args(flags)
             .env("LC_ALL", "C")
             .stdin(Stdio::null())
             .output()
-            .map_err(MacPortsError::Io)?;
+            .map_err(|err| MacPortsError::Io(exec_err_to_io(err)))?;
         check_capture(output)
     }
 }
@@ -113,38 +126,53 @@ impl MacPorts {
 impl Install for MacPorts {
     type Error = MacPortsError;
 
-    fn install(&self, package: &PackageName) -> Result<(), Self::Error> {
-        self.run_pkg("install", package)
+    fn install_with_options(
+        &self,
+        package: &PackageName,
+        options: &ActionOptions,
+    ) -> Result<(), Self::Error> {
+        self.run_pkg("install", package, options)
     }
 }
 
 impl Remove for MacPorts {
     type Error = MacPortsError;
 
-    fn remove(&self, package: &PackageName) -> Result<(), Self::Error> {
-        self.run_pkg("uninstall", package)
+    fn remove_with_options(
+        &self,
+        package: &PackageName,
+        options: &ActionOptions,
+    ) -> Result<(), Self::Error> {
+        self.run_pkg("uninstall", package, options)
     }
 }
 
 impl Update for MacPorts {
     type Error = MacPortsError;
 
-    fn update(&self, package: &PackageName) -> Result<(), Self::Error> {
-        self.run_pkg("upgrade", package)
+    fn update_with_options(
+        &self,
+        package: &PackageName,
+        options: &ActionOptions,
+    ) -> Result<(), Self::Error> {
+        self.run_pkg("upgrade", package, options)
     }
 }
 
 impl UpdateSources for MacPorts {
     type Error = MacPortsError;
 
-    fn update_sources(&self) -> Result<(), Self::Error> {
+    fn update_sources_with_options(&self, options: &ActionOptions) -> Result<(), Self::Error> {
+        reject_action_extra(options)?;
         let output = self
             .command()
             .arg("selfupdate")
+            .args(&options.flags)
             .stdin(Stdio::inherit())
             .stdout(Stdio::inherit())
-            .output()
-            .map_err(MacPortsError::Io)?;
+            .stderr(Stdio::piped())
+            .exec()
+            .map_err(|err| MacPortsError::Io(exec_err_to_io(err)))?;
         check(output)
     }
 }
@@ -155,7 +183,7 @@ impl List for MacPorts {
     fn list(&self, query: &str, options: &QueryOptions) -> Result<Vec<Package>, Self::Error> {
         reject_extra(options)?;
         validate_query(query, true)?;
-        let stdout = self.text_output(&["installed"])?;
+        let stdout = self.text_output(&["installed"], &options.flags)?;
         Ok(parse_installed(&stdout, query, options.version.as_deref()))
     }
 }
@@ -177,7 +205,16 @@ impl Search for MacPorts {
     fn search(&self, query: &str, options: &QueryOptions) -> Result<Vec<Package>, Self::Error> {
         reject_extra(options)?;
         validate_query(query, false)?;
-        let stdout = self.text_output(&["search", "--line", "--", query])?;
+        let output = self
+            .command()
+            .args(["search", "--line"])
+            .args(&options.flags)
+            .args(["--", query])
+            .env("LC_ALL", "C")
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|err| MacPortsError::Io(exec_err_to_io(err)))?;
+        let stdout = check_capture(output)?;
         Ok(parse_search_line(
             &stdout,
             query,
@@ -187,6 +224,13 @@ impl Search for MacPorts {
 }
 
 fn reject_extra(options: &QueryOptions) -> Result<(), MacPortsError> {
+    if let Some(key) = options.extra.keys().next() {
+        return Err(MacPortsError::UnsupportedOption(key.clone()));
+    }
+    Ok(())
+}
+
+fn reject_action_extra(options: &ActionOptions) -> Result<(), MacPortsError> {
     if let Some(key) = options.extra.keys().next() {
         return Err(MacPortsError::UnsupportedOption(key.clone()));
     }

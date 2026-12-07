@@ -18,7 +18,7 @@
 #![cfg(feature = "cargo")]
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use neotales_ospm_lang_tools::cargo::Cargo;
@@ -83,9 +83,9 @@ impl Fixture {
     /// and the fixture registry home keep it off the network; the path crate
     /// has no dependencies. The inherited environment still applies except for
     /// the rustc wrappers removed here.
-    fn install(&self, crate_dir: &Path) -> Output {
-        let mut command = Cargo::with_executable(cargo_executable()).command();
-        command
+    fn install(&self, crate_dir: &Path) -> neotales_exec::Output {
+        let command = Cargo::with_executable(cargo_executable())
+            .command()
             .args(["install", "--offline", "--root"])
             .arg(self.dir.join("root"))
             .arg("--path")

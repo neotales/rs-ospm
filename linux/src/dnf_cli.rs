@@ -5,12 +5,15 @@ use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Output, Stdio};
+use std::process::{ExitStatus, Stdio};
 
+use neotales_exec::{Command, Output};
 use neotales_ospm_core::{
-    Install, InstallFile, IsInstalled, List, Package, PackageName, QueryOptions, Remove, Search,
-    Update, UpdateSources,
+    ActionOptions, Install, InstallFile, IsInstalled, List, Package, PackageName, QueryOptions,
+    Remove, Search, Update, UpdateSources,
 };
+
+use crate::exec_err_to_io;
 
 /// Failure while invoking DNF.
 #[derive(Debug)]
@@ -97,29 +100,42 @@ impl Dnf {
         Command::new(&self.executable)
     }
 
-    fn run_mutating(&self, args: &[&str]) -> Result<(), DnfError> {
-        let mut cmd = self.command();
-        cmd.arg(args[0]);
+    fn run_mutating(
+        &self,
+        verb: &str,
+        options: &ActionOptions,
+        args: &[&str],
+    ) -> Result<(), DnfError> {
+        reject_action_extra(options)?;
+        let mut cmd = self.command().arg(verb);
         if self.assume_yes {
-            cmd.arg("-y");
+            cmd = cmd.arg("-y");
         }
-        cmd.args(&args[1..]);
+        cmd = cmd.args(&options.flags).args(args);
         check(
             cmd.stdin(Stdio::inherit())
                 .stdout(Stdio::inherit())
-                .output()
-                .map_err(DnfError::Io)?,
+                .stderr(Stdio::piped())
+                .exec()
+                .map_err(|err| DnfError::Io(exec_err_to_io(err)))?,
         )
     }
 
-    fn text_output(&self, args: &[&str]) -> Result<String, DnfError> {
-        let output = self
-            .command()
-            .args(args)
+    fn text_output(
+        &self,
+        args: &[&str],
+        flags: &[String],
+        tail: Option<&str>,
+    ) -> Result<String, DnfError> {
+        let mut cmd = self.command().args(args).args(flags);
+        if let Some(arg) = tail {
+            cmd = cmd.arg(arg);
+        }
+        let output = cmd
             .env("LC_ALL", "C")
             .stdin(Stdio::null())
             .output()
-            .map_err(DnfError::Io)?;
+            .map_err(|err| DnfError::Io(exec_err_to_io(err)))?;
         check_capture(output)
     }
 }
@@ -127,38 +143,53 @@ impl Dnf {
 impl Install for Dnf {
     type Error = DnfError;
 
-    fn install(&self, package: &PackageName) -> Result<(), Self::Error> {
-        self.run_mutating(&["install", package.as_str()])
+    fn install_with_options(
+        &self,
+        package: &PackageName,
+        options: &ActionOptions,
+    ) -> Result<(), Self::Error> {
+        self.run_mutating("install", options, &[package.as_str()])
     }
 }
 
 impl Remove for Dnf {
     type Error = DnfError;
 
-    fn remove(&self, package: &PackageName) -> Result<(), Self::Error> {
-        self.run_mutating(&["remove", package.as_str()])
+    fn remove_with_options(
+        &self,
+        package: &PackageName,
+        options: &ActionOptions,
+    ) -> Result<(), Self::Error> {
+        self.run_mutating("remove", options, &[package.as_str()])
     }
 }
 
 impl Update for Dnf {
     type Error = DnfError;
 
-    fn update(&self, package: &PackageName) -> Result<(), Self::Error> {
-        self.run_mutating(&["upgrade", package.as_str()])
+    fn update_with_options(
+        &self,
+        package: &PackageName,
+        options: &ActionOptions,
+    ) -> Result<(), Self::Error> {
+        self.run_mutating("upgrade", options, &[package.as_str()])
     }
 }
 
 impl UpdateSources for Dnf {
     type Error = DnfError;
 
-    fn update_sources(&self) -> Result<(), Self::Error> {
+    fn update_sources_with_options(&self, options: &ActionOptions) -> Result<(), Self::Error> {
+        reject_action_extra(options)?;
         let output = self
             .command()
             .arg("makecache")
+            .args(&options.flags)
             .stdin(Stdio::inherit())
             .stdout(Stdio::inherit())
-            .output()
-            .map_err(DnfError::Io)?;
+            .stderr(Stdio::piped())
+            .exec()
+            .map_err(|err| DnfError::Io(exec_err_to_io(err)))?;
         check(output)
     }
 }
@@ -166,19 +197,24 @@ impl UpdateSources for Dnf {
 impl InstallFile for Dnf {
     type Error = DnfError;
 
-    fn install_file(&self, path: &Path) -> Result<(), Self::Error> {
+    fn install_file_with_options(
+        &self,
+        path: &Path,
+        options: &ActionOptions,
+    ) -> Result<(), Self::Error> {
+        reject_action_extra(options)?;
         let abs = std::fs::canonicalize(path).map_err(DnfError::Io)?;
-        let mut cmd = self.command();
-        cmd.arg("install");
+        let mut cmd = self.command().arg("install");
         if self.assume_yes {
-            cmd.arg("-y");
+            cmd = cmd.arg("-y");
         }
-        cmd.arg(abs);
+        cmd = cmd.args(&options.flags).arg(abs);
         check(
             cmd.stdin(Stdio::inherit())
                 .stdout(Stdio::inherit())
-                .output()
-                .map_err(DnfError::Io)?,
+                .stderr(Stdio::piped())
+                .exec()
+                .map_err(|err| DnfError::Io(exec_err_to_io(err)))?,
         )
     }
 }
@@ -189,11 +225,8 @@ impl List for Dnf {
     fn list(&self, query: &str, options: &QueryOptions) -> Result<Vec<Package>, Self::Error> {
         reject_extra(options)?;
         validate_query(query, true)?;
-        let mut args = vec!["list", "--installed"];
-        if !query.is_empty() {
-            args.push(query);
-        }
-        let stdout = match self.text_output(&args) {
+        let tail = (!query.is_empty()).then_some(query);
+        let stdout = match self.text_output(&["list", "--installed"], &options.flags, tail) {
             Ok(out) => out,
             Err(DnfError::CommandFailed { stderr, .. })
                 if String::from_utf8_lossy(&stderr)
@@ -231,7 +264,7 @@ impl Search for Dnf {
     fn search(&self, query: &str, options: &QueryOptions) -> Result<Vec<Package>, Self::Error> {
         reject_extra(options)?;
         validate_query(query, false)?;
-        let stdout = self.text_output(&["search", query])?;
+        let stdout = self.text_output(&["search"], &options.flags, Some(query))?;
         Ok(parse_whitespace_table(
             &stdout,
             query,
@@ -243,6 +276,13 @@ impl Search for Dnf {
 }
 
 fn reject_extra(options: &QueryOptions) -> Result<(), DnfError> {
+    if let Some(key) = options.extra.keys().next() {
+        return Err(DnfError::UnsupportedOption(key.clone()));
+    }
+    Ok(())
+}
+
+fn reject_action_extra(options: &ActionOptions) -> Result<(), DnfError> {
     if let Some(key) = options.extra.keys().next() {
         return Err(DnfError::UnsupportedOption(key.clone()));
     }

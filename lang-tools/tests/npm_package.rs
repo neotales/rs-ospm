@@ -1,6 +1,8 @@
 //! Verify npm package-name and version validation without running npm.
 
-use neotales_ospm_npm_cli::{InvalidPackageSpec, NpmPackage};
+#![cfg(feature = "npm")]
+
+use neotales_ospm_lang_tools::npm::{InvalidPackageSpec, NpmPackage};
 
 #[test]
 fn accepts_unscoped_and_scoped_names() {

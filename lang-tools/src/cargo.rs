@@ -6,11 +6,14 @@
 //! existing executables; the crate README lists the rules Cargo applies.
 use std::error::Error;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Output, Stdio};
+use std::process::{ExitStatus, Stdio};
 
+use neotales_exec::{Command, Output};
 use neotales_ospm_core::{
-    Install, IsInstalled, List, Package, PackageName, QueryOptions, Remove, Search,
+    ActionOptions, Install, IsInstalled, List, Package, PackageName, QueryOptions, Remove, Search,
 };
+
+use crate::exec_err_to_io;
 
 /// Failure while invoking Cargo.
 #[derive(Debug)]
@@ -136,85 +139,84 @@ impl Cargo {
         Command::new(&self.executable)
     }
 
-    fn push_root(&self, command: &mut Command) {
+    fn with_root(&self, command: Command) -> Command {
         if let Some(root) = &self.install_root {
-            command.arg("--root").arg(root);
+            command.arg("--root").arg(root)
+        } else {
+            command
         }
     }
 
-    fn run(&self, action: &str, package: &PackageName) -> Result<(), CargoError> {
-        let mut command = self.command();
-        command.arg(action);
-        self.push_root(&mut command);
-        command.arg("--").arg(package.as_str());
-        self.execute(&mut command)
+    fn run(
+        &self,
+        action: &str,
+        package: &PackageName,
+        options: &ActionOptions,
+    ) -> Result<(), CargoError> {
+        if let Some(key) = options.extra.keys().next() {
+            return Err(CargoError::UnsupportedOption(key.clone()));
+        }
+        let mut command = self.with_root(self.command().arg(action));
+        if action == "install"
+            && let Some(version) = &options.version
+        {
+            command = command.args(["--version", version]);
+        }
+        command = command.args(&options.flags).arg("--").arg(package.as_str());
+        self.execute(command)
     }
 
-    fn execute(&self, command: &mut Command) -> Result<(), CargoError> {
+    fn execute(&self, command: Command) -> Result<(), CargoError> {
         check(
             command
                 .stdin(Stdio::inherit())
                 .stdout(Stdio::inherit())
-                .output()
-                .map_err(CargoError::Io)?,
+                .stderr(Stdio::piped())
+                .exec()
+                .map_err(|err| CargoError::Io(exec_err_to_io(err)))?,
         )
     }
 
     fn list_command(&self) -> Command {
-        let mut command = self.command();
-        command.args(["install", "--list"]);
-        self.push_root(&mut command);
-        // Parsing below expects one record per crate, without colour escapes.
-        command.env("CARGO_TERM_COLOR", "never");
-        command
+        self.with_root(self.command().args(["install", "--list"]))
+            // Parsing below expects one record per crate, without colour escapes.
+            .env("CARGO_TERM_COLOR", "never")
     }
 }
 
 impl Install for Cargo {
     type Error = CargoError;
 
-    /// Installs the crate's executables into the configured install root.
-    ///
-    /// Installing builds the crate and runs its build script with the calling
-    /// user's permissions. Cargo selects the registry version from its own
-    /// configuration. When the version or source, the binary names, the
-    /// feature set, the profile, or the target differs from Cargo's tracking
-    /// record, Cargo rebuilds and replaces the executables. When they match,
-    /// Cargo leaves the installation alone and reports success. This backend
-    /// exposes no force, version, source, feature, profile, or target option,
-    /// so it cannot promise that an existing installation is unchanged; use
-    /// [`command`](Cargo::command) for those operations.
-    fn install(&self, package: &PackageName) -> Result<(), Self::Error> {
-        self.run("install", package)
+    fn install_with_options(
+        &self,
+        package: &PackageName,
+        options: &ActionOptions,
+    ) -> Result<(), Self::Error> {
+        self.run("install", package, options)
     }
 }
 
 impl Remove for Cargo {
     type Error = CargoError;
 
-    /// Removes the crate's installed executables and tracking entry from the
-    /// configured install root. Cargo's cache and registry data are not
-    /// removed.
-    fn remove(&self, package: &PackageName) -> Result<(), Self::Error> {
-        self.run("uninstall", package)
+    fn remove_with_options(
+        &self,
+        package: &PackageName,
+        options: &ActionOptions,
+    ) -> Result<(), Self::Error> {
+        self.run("uninstall", package, options)
     }
 }
 
 impl List for Cargo {
     type Error = CargoError;
 
-    /// Lists installed executable crates.
-    ///
-    /// `query` matches a substring of the crate name; an empty query returns
-    /// every installed crate. `options.version` must equal the installed
-    /// version exactly. `options.extra` must be empty because Cargo's install
-    /// listing has no provider options.
     fn list(&self, query: &str, options: &QueryOptions) -> Result<Vec<Package>, Self::Error> {
         reject_extra(options)?;
         if query.contains('\0') {
             return Err(CargoError::InvalidQuery);
         }
-        let output = text_output(&mut self.list_command())?;
+        let output = text_output(self.list_command().args(&options.flags))?;
         let mut packages = parse_installed(&output)?;
         packages.retain(|package| {
             package.name.contains(query)
@@ -253,14 +255,16 @@ impl Search for Cargo {
         if query.is_empty() || query.contains('\0') {
             return Err(CargoError::InvalidQuery);
         }
-        let mut command = self.command();
-        command.arg("search");
+        let mut command = self.command().arg("search");
         if let Some(limit) = limit {
-            command.arg("--limit").arg(limit.to_string());
+            command = command.arg("--limit").arg(limit.to_string());
         }
-        command.arg("--").arg(query);
-        command.env("CARGO_TERM_COLOR", "never");
-        let output = text_output(&mut command)?;
+        command = command
+            .args(&options.flags)
+            .arg("--")
+            .arg(query)
+            .env("CARGO_TERM_COLOR", "never");
+        let output = text_output(command)?;
         let mut packages = parse_search(&output)?;
         if let Some(wanted) = &options.version {
             packages.retain(|package| &package.version == wanted);
@@ -280,8 +284,10 @@ fn check(output: Output) -> Result<(), CargoError> {
     }
 }
 
-fn text_output(command: &mut Command) -> Result<String, CargoError> {
-    let output = command.output().map_err(CargoError::Io)?;
+fn text_output(command: Command) -> Result<String, CargoError> {
+    let output = command
+        .output()
+        .map_err(|err| CargoError::Io(exec_err_to_io(err)))?;
     if !output.status.success() {
         return Err(CargoError::CommandFailed {
             status: output.status,

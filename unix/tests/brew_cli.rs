@@ -400,10 +400,10 @@ printf '%s\n' "${HOMEBREW_NO_AUTO_UPDATE-unset}" > "$0.auto-update"
     );
     let brew = Brew::with_executable(&executable);
 
-    let mut command = brew.command();
+    let command = brew.command();
     assert_eq!(command.get_program(), executable.as_os_str());
-    command.arg("--version");
     let status = command
+        .arg("--version")
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
         .status()

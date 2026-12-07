@@ -1,13 +1,13 @@
 //! Verify process arguments and error handling without touching real npm state.
-#![cfg(unix)]
+#![cfg(all(unix, feature = "npm"))]
 
-mod support;
+mod npm_support;
 
 use std::path::Path;
 
 use neotales_ospm_core::{Install, List, PackageName, Remove};
-use neotales_ospm_npm_cli::{InvalidPackageSpec, Npm, NpmError, NpmPackage};
-use support::{FakeProcess, with_npm_retry};
+use neotales_ospm_lang_tools::npm::{InvalidPackageSpec, Npm, NpmError, NpmPackage};
+use npm_support::{FakeProcess, with_npm_retry};
 
 fn package(name: &str) -> PackageName {
     PackageName::new(name).unwrap()

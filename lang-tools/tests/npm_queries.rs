@@ -1,13 +1,13 @@
 //! Verify list and search parsing, filtering, and option validation.
-#![cfg(unix)]
+#![cfg(all(unix, feature = "npm"))]
 
-mod support;
+mod npm_support;
 
 use std::fs;
 
 use neotales_ospm_core::{IsInstalled, List, Package, PackageName, QueryOptions, Search};
-use neotales_ospm_npm_cli::{Npm, NpmError, NpmPackage};
-use support::{FakeProcess, with_npm_retry};
+use neotales_ospm_lang_tools::npm::{Npm, NpmError, NpmPackage};
+use npm_support::{FakeProcess, with_npm_retry};
 
 const INSTALLED: &str = r#"{
   "name": "lib",

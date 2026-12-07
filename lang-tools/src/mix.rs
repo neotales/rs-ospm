@@ -3,9 +3,14 @@ use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Output, Stdio};
+use std::process::{ExitStatus, Stdio};
 
-use neotales_ospm_core::{Install, IsInstalled, List, Package, PackageName, QueryOptions, Remove};
+use neotales_exec::{Command, Output};
+use neotales_ospm_core::{
+    ActionOptions, Install, IsInstalled, List, Package, PackageName, QueryOptions, Remove,
+};
+
+use crate::exec_err_to_io;
 
 /// Failure while invoking `mix escript`.
 #[derive(Debug)]
@@ -104,35 +109,40 @@ impl MixEscript {
 
     /// Installs an Elixir escript pinned to `version` (`mix escript.install hex <pkg> <ver> [--force]`).
     pub fn install_version(&self, package: &PackageName, version: &str) -> Result<(), MixError> {
-        validate_version(version)?;
-        let mut cmd = self.command();
-        cmd.args(["escript.install", "hex", package.as_str(), version]);
-        if self.force {
-            cmd.arg("--force");
-        }
-        check(
-            cmd.stdin(Stdio::inherit())
-                .stdout(Stdio::inherit())
-                .output()
-                .map_err(MixError::Io)?,
-        )
+        let options = ActionOptions::new().with_version(version);
+        self.install_with_options(package, &options)
     }
 }
 
 impl Install for MixEscript {
     type Error = MixError;
 
-    fn install(&self, package: &PackageName) -> Result<(), Self::Error> {
-        let mut cmd = self.command();
-        cmd.args(["escript.install", "hex", package.as_str()]);
-        if self.force {
-            cmd.arg("--force");
+    fn install_with_options(
+        &self,
+        package: &PackageName,
+        options: &ActionOptions,
+    ) -> Result<(), Self::Error> {
+        if let Some(key) = options.extra.keys().next() {
+            return Err(MixError::UnsupportedOption(key.clone()));
         }
+        let mut cmd = self
+            .command()
+            .args(["escript.install", "hex", package.as_str()]);
+        if let Some(version) = &options.version {
+            validate_version(version)?;
+            cmd = cmd.arg(version);
+        }
+        if self.force {
+            cmd = cmd.arg("--force");
+        }
+        cmd = cmd
+            .args(&options.flags)
+            .stdin(Stdio::inherit())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::piped());
         check(
-            cmd.stdin(Stdio::inherit())
-                .stdout(Stdio::inherit())
-                .output()
-                .map_err(MixError::Io)?,
+            cmd.exec()
+                .map_err(|err| MixError::Io(exec_err_to_io(err)))?,
         )
     }
 }
@@ -140,17 +150,26 @@ impl Install for MixEscript {
 impl Remove for MixEscript {
     type Error = MixError;
 
-    fn remove(&self, package: &PackageName) -> Result<(), Self::Error> {
-        let mut cmd = self.command();
-        cmd.args(["escript.uninstall", package.as_str()]);
-        if self.force {
-            cmd.arg("--force");
+    fn remove_with_options(
+        &self,
+        package: &PackageName,
+        options: &ActionOptions,
+    ) -> Result<(), Self::Error> {
+        if let Some(key) = options.extra.keys().next() {
+            return Err(MixError::UnsupportedOption(key.clone()));
         }
+        let mut cmd = self.command().args(["escript.uninstall", package.as_str()]);
+        if self.force {
+            cmd = cmd.arg("--force");
+        }
+        cmd = cmd
+            .args(&options.flags)
+            .stdin(Stdio::inherit())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::piped());
         check(
-            cmd.stdin(Stdio::inherit())
-                .stdout(Stdio::inherit())
-                .output()
-                .map_err(MixError::Io)?,
+            cmd.exec()
+                .map_err(|err| MixError::Io(exec_err_to_io(err)))?,
         )
     }
 }
@@ -166,10 +185,11 @@ impl List for MixEscript {
         let output = self
             .command()
             .arg("escript")
+            .args(&options.flags)
             .env("LC_ALL", "C")
             .stdin(Stdio::null())
             .output()
-            .map_err(MixError::Io)?;
+            .map_err(|err| MixError::Io(exec_err_to_io(err)))?;
         let stdout = check_capture(output)?;
         Ok(parse_escript_list(&stdout, query))
     }

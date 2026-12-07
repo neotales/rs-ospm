@@ -1,15 +1,16 @@
 //! Verified archive download and single-file installation.
 use std::cell::Cell;
 use std::error::Error;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs::File;
 use std::io::{self, Read, Seek, Write};
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, ExitStatus};
+use std::process::ExitStatus;
 use std::time::Duration;
 
 use globset::{Glob, GlobMatcher};
+use neotales_exec::Command;
 use regex::Regex;
 use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
@@ -611,13 +612,12 @@ fn install_inner(file: &mut File, options: &InstallOptions) -> Result<PathBuf, I
         run_script(&dir, &staged, script, &target)?;
     }
     if let Some(command) = &options.post_install {
-        let status =
-            run_command(Command::new(&command.program).args(&command.args)).map_err(|source| {
-                InstallError::PostInstallSpawnFailed {
-                    source,
-                    installed: target.clone(),
-                }
-            })?;
+        let status = run_command(&command.program, &command.args, None).map_err(|source| {
+            InstallError::PostInstallSpawnFailed {
+                source,
+                installed: target.clone(),
+            }
+        })?;
         if !status.success() {
             return Err(InstallError::PostInstallFailed {
                 status,
@@ -752,14 +752,11 @@ fn run_script(
     script: &ArchiveScript,
     installed: &Path,
 ) -> Result<(), InstallError> {
-    let status = run_command(
-        Command::new(staged)
-            .args(&script.args)
-            .current_dir(dir.path()),
-    )
-    .map_err(|source| InstallError::ScriptSpawnFailed {
-        source,
-        installed: installed.to_path_buf(),
+    let status = run_command(staged, &script.args, Some(dir.path())).map_err(|source| {
+        InstallError::ScriptSpawnFailed {
+            source,
+            installed: installed.to_path_buf(),
+        }
     })?;
     if status.success() {
         Ok(())
@@ -777,11 +774,19 @@ fn run_script(
 /// same process can fork while a writable descriptor is briefly inherited,
 /// leaving the inode write-busy until that child execs. A bounded retry turns
 /// that race into a short wait instead of failing a valid script.
-fn run_command(command: &mut Command) -> io::Result<ExitStatus> {
+fn run_command(
+    program: impl AsRef<OsStr>,
+    args: &[OsString],
+    current_dir: Option<&Path>,
+) -> io::Result<ExitStatus> {
     const RETRIES: u32 = 20;
     let mut attempts = 0;
     loop {
-        match command.status() {
+        let mut command = Command::new(program.as_ref()).args(args);
+        if let Some(dir) = current_dir {
+            command = command.current_dir(dir);
+        }
+        match command.status().map_err(exec_err_to_io) {
             Err(error)
                 if error.kind() == io::ErrorKind::ExecutableFileBusy && attempts < RETRIES =>
             {
@@ -790,6 +795,15 @@ fn run_command(command: &mut Command) -> io::Result<ExitStatus> {
             }
             result => return result,
         }
+    }
+}
+
+fn exec_err_to_io(err: neotales_exec::Error) -> io::Error {
+    match err {
+        neotales_exec::Error::Spawn { source, .. } | neotales_exec::Error::Wait { source, .. } => {
+            source
+        }
+        other => io::Error::other(other),
     }
 }
 

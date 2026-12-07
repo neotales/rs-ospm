@@ -10,29 +10,30 @@
 //! so an output overflow also terminates descendants. The backend never
 //! requests elevation. Node is a runtime, not a package manager: runtime
 //! discovery is separate through [`NodeRuntime`].
-#![doc = include_str!("../README.md")]
-#![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
 use std::error::Error;
+use std::ffi::OsStr;
 use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Output};
+use std::process::{ExitStatus, Stdio};
 
+use neotales_exec::{Command, Output, OutputStream};
 use neotales_ospm_core::{
-    Install, IsInstalled, List, Package, PackageName, QueryOptions, Remove, Search,
+    ActionOptions, Install, IsInstalled, List, Package, PackageName, QueryOptions, Remove, Search,
 };
 
-mod capture;
 mod json;
 mod node;
 
 pub use node::{NodeError, NodeRuntime};
 
-use capture::CaptureError;
+use crate::exec_err_to_io;
 use json::Json;
+
+pub(crate) const MAX_STREAM_BYTES: usize = 16 * 1024 * 1024;
 
 /// An npm global-package installation backed by the `npm` executable.
 ///
@@ -139,9 +140,11 @@ impl Npm {
         Command::new(&self.executable)
     }
 
-    fn push_prefix(&self, command: &mut Command) {
+    fn with_prefix_arg(&self, command: Command) -> Command {
         if let Some(prefix) = &self.prefix {
-            command.arg("--prefix").arg(prefix);
+            command.arg("--prefix").arg(prefix)
+        } else {
+            command
         }
     }
 
@@ -167,12 +170,6 @@ impl Npm {
 
     /// Returns `true` when the configured prefix cannot contain global
     /// packages because its exact expected package directory is absent.
-    ///
-    /// A missing prefix and a prefix with no layout directory are empty
-    /// package sets. A layout that exists but is not a directory is an error,
-    /// not an empty list, and returns [`NpmError::PrefixInvalid`]. An existing
-    /// package directory is listed by npm, so any npm error after this check is
-    /// returned to the caller.
     fn prefix_has_no_packages(&self) -> Result<bool, NpmError> {
         let Some(prefix) = &self.prefix else {
             return Ok(false);
@@ -204,72 +201,75 @@ impl Npm {
     }
 
     /// Confirms that the configured npm executable can be started.
-    ///
-    /// A missing prefix is an empty package set, but that must not hide a
-    /// missing or broken npm. `npm --version` is used because it needs no
-    /// registry access and no project.
     fn verify_backend(&self) -> Result<(), NpmError> {
-        let mut command = self.command();
-        command.arg("--version");
-        run_status(command)
+        run_status(self.command().arg("--version"))
     }
 
     fn list_command(&self) -> Command {
-        let mut command = self.command();
-        command.args(["ls", "--global", "--json", "--depth=0"]);
-        self.push_prefix(&mut command);
-        command
+        self.with_prefix_arg(
+            self.command()
+                .args(["ls", "--global", "--json", "--depth=0"]),
+        )
     }
 
-    fn search_command(&self, query: &str, limit: Option<u32>) -> Command {
-        let mut command = self.command();
-        command.args(["search", "--json"]);
+    fn search_command(&self, query: &str, limit: Option<u32>, flags: &[String]) -> Command {
+        let mut command = self.command().args(["search", "--json"]);
         if let Some(limit) = limit {
-            command.arg(format!("--searchlimit={limit}"));
+            command = command.arg(format!("--searchlimit={limit}"));
         }
-        command.arg(query);
-        command
+        command.args(flags).arg(query)
     }
 
     /// Installs one package into the global prefix.
-    ///
-    /// `package` carries the name and optional version, range, or dist-tag.
-    /// npm resolves the request against its configured registry. Lifecycle
-    /// scripts are ignored unless [`allow_scripts`](Npm::allow_scripts)
-    /// enabled them. A configured prefix is passed as `--prefix`; otherwise
-    /// npm's global prefix applies. The process receives no interactive
-    /// standard input, and its output is captured.
     pub fn install_package(&self, package: &NpmPackage) -> Result<(), NpmError> {
+        self.install_package_with_flags(package, std::iter::empty::<&OsStr>())
+    }
+
+    /// Installs one package into the global prefix with additional CLI flags.
+    pub fn install_package_with_flags<I, S>(
+        &self,
+        package: &NpmPackage,
+        flags: I,
+    ) -> Result<(), NpmError>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
         self.check_prefix_arguments()?;
-        let mut command = self.command();
-        command.args(["install", "--global"]);
-        self.push_prefix(&mut command);
-        command.args(["--no-audit", "--no-fund", "--progress=false"]);
+        let mut command = self.with_prefix_arg(self.command().args(["install", "--global"]));
+        command = command.args(["--no-audit", "--no-fund", "--progress=false"]);
         if !self.allow_scripts {
-            command.arg("--ignore-scripts");
+            command = command.arg("--ignore-scripts");
         }
-        command.arg(package.argument());
+        command = command.args(flags).arg(package.argument());
         run_status(command)
     }
 
     /// Removes one package from the global prefix.
-    ///
-    /// Only the package name is passed; a version or range on `package` is
-    /// ignored. npm removes the package it has installed under that name.
     pub fn remove_package(&self, package: &NpmPackage) -> Result<(), NpmError> {
+        self.remove_package_with_flags(package, std::iter::empty::<&OsStr>())
+    }
+
+    /// Removes one package from the global prefix with additional CLI flags.
+    pub fn remove_package_with_flags<I, S>(
+        &self,
+        package: &NpmPackage,
+        flags: I,
+    ) -> Result<(), NpmError>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
         self.check_prefix_arguments()?;
-        let mut command = self.command();
-        command.args(["uninstall", "--global"]);
-        self.push_prefix(&mut command);
-        command.args(["--no-audit", "--no-fund", "--progress=false"]);
-        command.arg(package.name());
+        let command = self
+            .with_prefix_arg(self.command().args(["uninstall", "--global"]))
+            .args(["--no-audit", "--no-fund", "--progress=false"])
+            .args(flags)
+            .arg(package.name());
         run_status(command)
     }
 
     /// Checks whether the global prefix contains the package's name.
-    ///
-    /// A version or range on `package` is ignored because npm reports the
-    /// installed version and this provider does not evaluate ranges.
     pub fn is_package_installed(&self, package: &NpmPackage) -> Result<bool, NpmError> {
         Ok(self
             .list("", &QueryOptions::default())?
@@ -281,14 +281,25 @@ impl Npm {
 impl Install for Npm {
     type Error = NpmError;
 
-    /// Installs the package at npm's default dist-tag.
+    /// Installs the package at `options.version` (or npm's default dist-tag when unset).
     ///
     /// The portable [`PackageName`] cannot carry a scoped name. Use
     /// [`Npm::install_package`] for a scoped package, an exact version, or a
     /// range.
-    fn install(&self, package: &PackageName) -> Result<(), Self::Error> {
-        let package = NpmPackage::new(package.as_str()).map_err(NpmError::InvalidPackage)?;
-        self.install_package(&package)
+    fn install_with_options(
+        &self,
+        package: &PackageName,
+        options: &ActionOptions,
+    ) -> Result<(), Self::Error> {
+        if let Some(key) = options.extra.keys().next() {
+            return Err(NpmError::UnsupportedOption(key.clone()));
+        }
+        let package = match &options.version {
+            Some(version) => NpmPackage::versioned(package.as_str(), version),
+            None => NpmPackage::new(package.as_str()),
+        }
+        .map_err(NpmError::InvalidPackage)?;
+        self.install_package_with_flags(&package, &options.flags)
     }
 }
 
@@ -296,12 +307,16 @@ impl Remove for Npm {
     type Error = NpmError;
 
     /// Removes the package by its portable name.
-    ///
-    /// The portable [`PackageName`] cannot carry a scoped name. Use
-    /// [`Npm::remove_package`] for a scoped package.
-    fn remove(&self, package: &PackageName) -> Result<(), Self::Error> {
+    fn remove_with_options(
+        &self,
+        package: &PackageName,
+        options: &ActionOptions,
+    ) -> Result<(), Self::Error> {
+        if let Some(key) = options.extra.keys().next() {
+            return Err(NpmError::UnsupportedOption(key.clone()));
+        }
         let package = NpmPackage::new(package.as_str()).map_err(NpmError::InvalidPackage)?;
-        self.remove_package(&package)
+        self.remove_package_with_flags(&package, &options.flags)
     }
 }
 
@@ -309,9 +324,6 @@ impl IsInstalled for Npm {
     type Error = NpmError;
 
     /// Checks npm's global package list for an exact name.
-    ///
-    /// The portable [`PackageName`] cannot carry a scoped name. Use
-    /// [`Npm::is_package_installed`] for a scoped name.
     fn is_installed(&self, package: &PackageName) -> Result<bool, Self::Error> {
         Ok(self
             .list("", &QueryOptions::default())?
@@ -324,11 +336,6 @@ impl List for Npm {
     type Error = NpmError;
 
     /// Lists installed global packages.
-    ///
-    /// `query` matches a substring of the package name; an empty query returns
-    /// every installed package. `options.version` must equal the installed
-    /// version exactly. `options.extra` must be empty because npm's global
-    /// listing has no provider options.
     fn list(&self, query: &str, options: &QueryOptions) -> Result<Vec<Package>, Self::Error> {
         reject_extra(options)?;
         if query.contains('\0') {
@@ -339,7 +346,7 @@ impl List for Npm {
             self.verify_backend()?;
             return Ok(Vec::new());
         }
-        let output = run_captured(self.list_command())?;
+        let output = run_captured(self.list_command().args(&options.flags))?;
         let value = match Json::parse(&output.stdout) {
             Ok(value) => value,
             Err(_) if !output.status.success() => {
@@ -379,19 +386,10 @@ impl Search for Npm {
     type Error = NpmError;
 
     /// Searches the configured npm registry.
-    ///
-    /// `query` is required and is passed to npm as one argument. The optional
-    /// `limit` key in `options.extra` must be a `u32` from 1 to 250 and becomes
-    /// npm's `--searchlimit`. `options.version` filters the current version npm
-    /// reports for each result; it does not enumerate published versions.
-    ///
-    /// On Windows the query is limited to ASCII letters, digits, and
-    /// ` .-_~@/+` because npm is normally a batch file and this crate cannot
-    /// validate `cmd.exe` argument escaping.
     fn search(&self, query: &str, options: &QueryOptions) -> Result<Vec<Package>, Self::Error> {
         let limit = search_limit(options)?;
         validate_search_query(query)?;
-        let output = run_captured(self.search_command(query, limit))?;
+        let output = run_captured(self.search_command(query, limit, &options.flags))?;
         let value = match Json::parse(&output.stdout) {
             Ok(value) => value,
             Err(_) if !output.status.success() => {
@@ -424,15 +422,6 @@ impl Search for Npm {
 }
 
 /// A validated npm package request.
-///
-/// The name is either `name` or `@scope/name`. The optional version is an exact
-/// version, a range, or a dist-tag. This type does not resolve the request; npm
-/// does that against its configured registry.
-///
-/// On Windows npm is normally a batch file. Names use only characters that are
-/// not `cmd.exe` metacharacters, but range expressions contain them, so Windows
-/// builds accept only versions made of ASCII letters, digits, `.`, `-`, and
-/// `+`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NpmPackage {
     name: String,
@@ -441,8 +430,6 @@ pub struct NpmPackage {
 
 impl NpmPackage {
     /// Validates a package name with no version.
-    ///
-    /// npm installs its default dist-tag when no version is supplied.
     pub fn new(name: impl Into<String>) -> Result<Self, InvalidPackageSpec> {
         let name = name.into();
         validate_name(&name)?;
@@ -453,12 +440,6 @@ impl NpmPackage {
     }
 
     /// Validates a package name and an exact version, range, or dist-tag.
-    ///
-    /// The version is passed to npm as text. This type rejects characters that
-    /// could act as a path, URL, or flag separator; it does not decide whether
-    /// npm's semver parser accepts the expression. On Windows, `cmd.exe`
-    /// metacharacters are also rejected, so range expressions with operators
-    /// are not accepted there.
     pub fn versioned(
         name: impl Into<String>,
         version: impl Into<String>,
@@ -495,12 +476,9 @@ impl NpmPackage {
 /// A name or version that this provider will not pass to npm.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum InvalidPackageSpec {
-    /// The name is empty, too long, or not `name` or `@scope/name` using
-    /// URL-safe characters.
+    /// The name is empty, too long, or not `name` or `@scope/name` using URL-safe characters.
     Name,
-    /// The version is empty, too long, or contains a character this provider
-    /// does not pass to npm. On Windows, `cmd.exe` metacharacters are rejected,
-    /// so range expressions with operators are not accepted.
+    /// The version is empty, too long, or contains an unsupported character.
     Version,
 }
 
@@ -524,8 +502,7 @@ impl Error for InvalidPackageSpec {}
 pub enum NpmError {
     /// The process could not be started or its output could not be read.
     Io(std::io::Error),
-    /// The supplied query is empty when required, starts with `-` for search,
-    /// or contains a NUL byte or control character.
+    /// The supplied query is invalid.
     InvalidQuery,
     /// A provider-specific query option is not supported by this operation.
     UnsupportedOption(String),
@@ -538,8 +515,7 @@ pub enum NpmError {
     },
     /// A portable package name cannot be represented as an npm package.
     InvalidPackage(InvalidPackageSpec),
-    /// npm's output was not valid UTF-8 or did not match the expected JSON
-    /// shape.
+    /// npm's output was not valid UTF-8 or did not match the expected JSON shape.
     InvalidOutput,
     /// npm returned an unsuccessful exit status without a structured error.
     CommandFailed {
@@ -566,11 +542,9 @@ pub enum NpmError {
     },
     /// The configured prefix could not be inspected.
     Prefix(std::io::Error),
-    /// The configured prefix exists but its expected directory layout is not
-    /// usable, such as a file where a directory is required.
+    /// The configured prefix exists but its expected directory layout is not usable.
     PrefixInvalid(PathBuf),
-    /// A Windows argument contains a `cmd.exe` metacharacter that this crate
-    /// cannot pass through the npm batch shim safely.
+    /// A Windows argument contains a `cmd.exe` metacharacter.
     UnsafeWindowsArgument(&'static str),
 }
 
@@ -634,12 +608,23 @@ impl Error for NpmError {
 }
 
 fn run_captured(command: Command) -> Result<Output, NpmError> {
-    capture::run(command).map_err(|error| match error {
-        CaptureError::Io(error) => NpmError::Io(error),
-        CaptureError::OutputTooLarge { stream, limit } => {
-            NpmError::OutputTooLarge { stream, limit }
-        }
-    })
+    command
+        .stdin(Stdio::null())
+        .max_output_bytes(MAX_STREAM_BYTES)
+        .fail_on_output_limit(true)
+        .output()
+        .map_err(|error| match error {
+            neotales_exec::Error::OutputTooLarge { stream, limit, .. } => {
+                NpmError::OutputTooLarge {
+                    stream: match stream {
+                        OutputStream::Stdout => "stdout",
+                        OutputStream::Stderr => "stderr",
+                    },
+                    limit,
+                }
+            }
+            other => NpmError::Io(exec_err_to_io(other)),
+        })
 }
 
 fn run_status(command: Command) -> Result<(), NpmError> {
@@ -783,13 +768,6 @@ fn parse_search(value: &Json) -> Result<Vec<Package>, NpmError> {
     Ok(packages)
 }
 
-/// Accepts a package name reported by npm.
-///
-/// This check is deliberately looser than [`validate_name`]: npm's registry
-/// still carries legacy names with URL-safe punctuation outside the subset
-/// accepted for new requests. The output is data, not a command argument, so
-/// the important checks are non-empty text, a length bound, and no whitespace
-/// or control characters.
 fn validate_reported_name(name: &str) -> Result<(), NpmError> {
     const MAX_REPORTED_NAME_LEN: usize = 214;
     if name.is_empty()
@@ -823,12 +801,6 @@ fn validate_reported_name(name: &str) -> Result<(), NpmError> {
     Ok(())
 }
 
-/// Accepts a conservative npm package name and an optional scope.
-///
-/// The rules follow npm's URL-safe subset: ASCII letters, digits, and
-/// `-._~`, with no leading `.`, `_`, or `-` and no trailing dot. A scoped name
-/// has exactly one `/` after the scope. Uppercase is accepted for legacy
-/// packages even though new npm names are lowercase.
 fn validate_name(name: &str) -> Result<(), InvalidPackageSpec> {
     const MAX_NAME_LEN: usize = 214;
     if name.is_empty() || name.len() > MAX_NAME_LEN || name.starts_with('-') {
@@ -862,25 +834,10 @@ fn validate_name_part(part: &str) -> Result<(), InvalidPackageSpec> {
     Ok(())
 }
 
-/// Accepts the version text this provider passes to npm.
-///
-/// Exact versions, ranges, and dist-tags share a small character set. The
-/// semver parser belongs to npm; this function only rejects characters that
-/// could be read as a path, URL, or flag separator.
 fn validate_version(version: &str) -> Result<(), InvalidPackageSpec> {
     validate_version_for(version, cfg!(windows))
 }
 
-/// Accepts the version text this provider passes to npm.
-///
-/// Exact versions, ranges, and dist-tags share a small character set. The
-/// semver parser belongs to npm; this function only rejects characters that
-/// could be read as a path, URL, or flag separator.
-///
-/// When `windows` is true, the version is also limited to ASCII letters,
-/// digits, `.`, `-`, and `+`. npm is normally a batch file on Windows, and this
-/// crate cannot validate `cmd.exe` argument escaping, so range operators and
-/// whitespace are rejected before npm starts.
 fn validate_version_for(version: &str, windows: bool) -> Result<(), InvalidPackageSpec> {
     const MAX_VERSION_LEN: usize = 256;
     if version.is_empty()
@@ -914,16 +871,11 @@ fn validate_version_for(version: &str, windows: bool) -> Result<(), InvalidPacka
     Ok(())
 }
 
-/// A configured prefix path that cannot be used safely.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum PathState {
-    /// The path does not exist.
     Missing,
-    /// The path resolves to a directory.
     Directory,
-    /// The path exists but is not a usable directory.
     Other,
-    /// An ancestor of the path is not a directory, so the path cannot exist.
     AncestorNotDirectory,
 }
 
@@ -964,13 +916,6 @@ fn global_modules_dir_for(prefix: &Path, windows: bool) -> PathBuf {
     }
 }
 
-/// Returns whether an argument is free of characters that `cmd.exe` treats
-/// specially.
-///
-/// This is used only on Windows, where npm is normally a batch file. It is a
-/// conservative allow-list check: ordinary paths with spaces, drive letters,
-/// and backslashes pass, while redirection, piping, expansion, grouping, and
-/// separator characters do not.
 fn windows_argument_is_safe(argument: &str) -> bool {
     !argument.chars().any(|character| {
         matches!(

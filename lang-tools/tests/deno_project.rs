@@ -1,12 +1,14 @@
 //! Project dependency operations through a fake Deno process.
-#![cfg(unix)]
+#![cfg(all(unix, feature = "deno"))]
 
-mod support;
+mod deno_support;
 
 use std::fs;
 
-use neotales_ospm_deno_cli::{Deno, DenoError, DependencySection, PackageName, RegistryPackage};
-use support::{FakeDeno, with_deno_retry};
+use deno_support::{FakeDeno, with_deno_retry};
+use neotales_ospm_lang_tools::deno::{
+    Deno, DenoError, DependencySection, PackageName, RegistryPackage,
+};
 use tempfile::TempDir;
 
 fn package() -> RegistryPackage {

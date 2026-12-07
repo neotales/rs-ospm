@@ -12,7 +12,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use neotales_ospm_npm_cli::{NodeError, NpmError};
+use neotales_ospm_lang_tools::npm::{NodeError, NpmError};
 use tempfile::TempDir;
 
 pub struct FakeProcess {

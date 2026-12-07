@@ -8,11 +8,16 @@ use std::error::Error;
 use std::fmt;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Stdio};
+use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
 
-use neotales_ospm_core::{IsInstalled, List, Package, PackageName, QueryOptions, Remove, Search};
+use neotales_exec::Command;
+use neotales_ospm_core::{
+    ActionOptions, IsInstalled, List, Package, PackageName, QueryOptions, Remove, Search,
+};
 use serde::Deserialize;
+
+use crate::exec_err_to_io;
 
 const DEFAULT_AUR_BASE_URL: &str = "https://aur.archlinux.org";
 const MAX_RPC_JSON_BYTES: u64 = 4 * 1024 * 1024;
@@ -230,18 +235,28 @@ struct AurRpcResponse {
 impl Remove for Aur {
     type Error = AurError;
 
-    fn remove(&self, package: &PackageName) -> Result<(), Self::Error> {
-        let mut cmd = self.command();
-        cmd.arg("-R");
-        if self.assume_yes {
-            cmd.arg("--noconfirm");
+    fn remove_with_options(
+        &self,
+        package: &PackageName,
+        options: &ActionOptions,
+    ) -> Result<(), Self::Error> {
+        if let Some(key) = options.extra.keys().next() {
+            return Err(AurError::UnsupportedOption(key.clone()));
         }
-        cmd.arg("--").arg(package.as_str());
-        let output = cmd
+        let mut cmd = self.command().arg("-R");
+        if self.assume_yes {
+            cmd = cmd.arg("--noconfirm");
+        }
+        cmd = cmd
+            .args(&options.flags)
+            .arg("--")
+            .arg(package.as_str())
             .stdin(Stdio::inherit())
             .stdout(Stdio::inherit())
-            .output()
-            .map_err(AurError::Io)?;
+            .stderr(Stdio::piped());
+        let output = cmd
+            .exec()
+            .map_err(|err| AurError::Io(exec_err_to_io(err)))?;
         if output.status.success() {
             Ok(())
         } else {
@@ -263,10 +278,11 @@ impl List for Aur {
         let output = self
             .command()
             .arg("-Qm")
+            .args(&options.flags)
             .env("LC_ALL", "C")
             .stdin(Stdio::null())
             .output()
-            .map_err(AurError::Io)?;
+            .map_err(|err| AurError::Io(exec_err_to_io(err)))?;
         if !output.status.success() {
             return Err(AurError::CommandFailed {
                 status: output.status,

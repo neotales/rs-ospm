@@ -2,9 +2,12 @@
 use std::error::Error;
 use std::fmt;
 use std::path::PathBuf;
-use std::process::{Command, ExitStatus, Stdio};
+use std::process::{ExitStatus, Stdio};
 
-use neotales_ospm_core::{Install, PackageName, Remove};
+use neotales_exec::Command;
+use neotales_ospm_core::{ActionOptions, Install, PackageName, Remove};
+
+use crate::exec_err_to_io;
 
 /// Failure invoking pacman.
 #[derive(Debug)]
@@ -58,14 +61,22 @@ impl Pacman {
     pub fn command(&self) -> Command {
         Command::new(&self.executable)
     }
-    fn run(&self, action: &str, package: &PackageName) -> Result<(), PacmanError> {
+    fn run(
+        &self,
+        action: &str,
+        package: &PackageName,
+        options: &ActionOptions,
+    ) -> Result<(), PacmanError> {
         let output = self
             .command()
-            .args([action, "--", package.as_str()])
+            .arg(action)
+            .args(&options.flags)
+            .args(["--", package.as_str()])
             .stdin(Stdio::inherit())
             .stdout(Stdio::inherit())
-            .output()
-            .map_err(PacmanError::Io)?;
+            .stderr(Stdio::piped())
+            .exec()
+            .map_err(|err| PacmanError::Io(exec_err_to_io(err)))?;
         if output.status.success() {
             Ok(())
         } else {
@@ -78,13 +89,21 @@ impl Pacman {
 }
 impl Install for Pacman {
     type Error = PacmanError;
-    fn install(&self, package: &PackageName) -> Result<(), Self::Error> {
-        self.run("-S", package)
+    fn install_with_options(
+        &self,
+        package: &PackageName,
+        options: &ActionOptions,
+    ) -> Result<(), Self::Error> {
+        self.run("-S", package, options)
     }
 }
 impl Remove for Pacman {
     type Error = PacmanError;
-    fn remove(&self, package: &PackageName) -> Result<(), Self::Error> {
-        self.run("-R", package)
+    fn remove_with_options(
+        &self,
+        package: &PackageName,
+        options: &ActionOptions,
+    ) -> Result<(), Self::Error> {
+        self.run("-R", package, options)
     }
 }

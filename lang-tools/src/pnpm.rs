@@ -10,11 +10,15 @@
 //! traits have no scope argument, so a caller could not tell whether a call
 //! touched a global tool directory or one project's manifest.
 use std::error::Error;
+use std::ffi::OsStr;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Stdio};
+use std::process::{ExitStatus, Stdio};
 
+use neotales_exec::Command;
 use serde_json::Value;
+
+use crate::exec_err_to_io;
 
 /// A pnpm executable invoked as an external process.
 ///
@@ -90,45 +94,62 @@ impl Pnpm {
     pub fn project_command(&self) -> Command {
         let mut command = self.command();
         if let Some(directory) = &self.project_directory {
-            command.current_dir(directory);
+            command = command.current_dir(directory);
         }
         command
     }
 
     /// Installs or updates a global tool.
-    ///
-    /// Runs `pnpm add --global` with the package argument. When the spec
-    /// carries an exact version, `--save-exact` is also passed so the global
-    /// manifest records that version rather than a range. The process receives
-    /// no interactive standard input, so an authentication prompt fails
-    /// instead of blocking.
     pub fn add_global(&self, package: &PackageSpec) -> Result<(), PnpmError> {
-        let mut command = self.command();
-        command.arg("add").arg("--global");
-        push_exactness(&mut command, package);
-        command.arg(package.argument());
-        run(&mut command)
+        self.add_global_with_flags(package, std::iter::empty::<&OsStr>())
+    }
+
+    /// Installs or updates a global tool, passing extra CLI flags before the package spec.
+    pub fn add_global_with_flags<I, S>(
+        &self,
+        package: &PackageSpec,
+        flags: I,
+    ) -> Result<(), PnpmError>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        let mut command = self.command().args(["add", "--global"]);
+        command = with_exactness(command, package)
+            .args(flags)
+            .arg(package.argument());
+        run(command)
     }
 
     /// Removes a global tool.
-    ///
-    /// Runs `pnpm remove --global` with the package name. The command does not
-    /// remove anything outside pnpm's global package directory.
     pub fn remove_global(&self, package: &PackageName) -> Result<(), PnpmError> {
-        let mut command = self.command();
-        command.arg("remove").arg("--global").arg(package.as_str());
-        run(&mut command)
+        self.remove_global_with_flags(package, std::iter::empty::<&OsStr>())
+    }
+
+    /// Removes a global tool with additional CLI flags.
+    pub fn remove_global_with_flags<I, S>(
+        &self,
+        package: &PackageName,
+        flags: I,
+    ) -> Result<(), PnpmError>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        let command = self
+            .command()
+            .args(["remove", "--global"])
+            .args(flags)
+            .arg(package.as_str());
+        run(command)
     }
 
     /// Lists global tools as pnpm reports them.
-    ///
-    /// Runs `pnpm list --global --depth 0 --json` and returns the entries in
-    /// the `dependencies` section. Only direct globally installed packages are
-    /// returned; transitive dependencies are not.
     pub fn list_global(&self) -> Result<Vec<InstalledPackage>, PnpmError> {
-        let mut command = self.command();
-        command.args(["list", "--global", "--depth", "0", "--json"]);
-        let value = run_json(&mut command)?;
+        let command = self
+            .command()
+            .args(["list", "--global", "--depth", "0", "--json"]);
+        let value = run_json(command)?;
         let projects = value.as_array().ok_or(PnpmError::InvalidOutput)?;
         let mut packages = Vec::new();
         for project in projects {
@@ -139,90 +160,93 @@ impl Pnpm {
     }
 
     /// Adds a dependency to the configured project.
-    ///
-    /// Runs `pnpm add` in the configured project directory with the selected
-    /// section flag. [`DependencySection::Regular`] passes `--save-prod`, so an
-    /// existing development dependency is moved to `dependencies` instead of
-    /// staying where it was. An exact version in the spec also passes
-    /// `--save-exact`. The process receives no interactive standard input.
     pub fn add_project(
         &self,
         package: &PackageSpec,
         section: DependencySection,
     ) -> Result<(), PnpmError> {
-        let mut command = self.project_command();
-        command.arg("add");
+        self.add_project_with_flags(package, section, std::iter::empty::<&OsStr>())
+    }
+
+    /// Adds a dependency to the configured project with additional CLI flags.
+    pub fn add_project_with_flags<I, S>(
+        &self,
+        package: &PackageSpec,
+        section: DependencySection,
+        flags: I,
+    ) -> Result<(), PnpmError>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        let mut command = self.project_command().arg("add");
         if let Some(flag) = section.flag() {
-            command.arg(flag);
+            command = command.arg(flag);
         }
-        push_exactness(&mut command, package);
-        command.arg(package.argument());
-        run(&mut command)
+        command = with_exactness(command, package)
+            .args(flags)
+            .arg(package.argument());
+        run(command)
     }
 
     /// Removes a dependency from the configured project.
-    ///
-    /// Runs `pnpm remove` in the configured project directory. Without a
-    /// section flag pnpm removes the package from every manifest section that
-    /// contains it.
     pub fn remove_project(&self, package: &PackageName) -> Result<(), PnpmError> {
-        let mut command = self.project_command();
-        command.arg("remove").arg(package.as_str());
-        run(&mut command)
+        self.remove_project_with_flags(package, std::iter::empty::<&OsStr>())
+    }
+
+    /// Removes a dependency from the configured project with additional CLI flags.
+    pub fn remove_project_with_flags<I, S>(
+        &self,
+        package: &PackageName,
+        flags: I,
+    ) -> Result<(), PnpmError>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        let command = self
+            .project_command()
+            .arg("remove")
+            .args(flags)
+            .arg(package.as_str());
+        run(command)
     }
 
     /// Installs dependencies for only the configured project.
-    ///
-    /// Runs `pnpm install --ignore-workspace` in the configured project
-    /// directory. `--ignore-workspace` keeps pnpm from selecting an enclosing
-    /// workspace, so no other workspace project, lockfile or lifecycle script
-    /// is touched. The trade-off is that pnpm treats the project as
-    /// standalone: it writes a lockfile inside the project and cannot resolve
-    /// `workspace:` dependency specifications. For a workspace-wide install,
-    /// use [`install_workspace`](Pnpm::install_workspace).
     pub fn install_project(&self) -> Result<(), PnpmError> {
-        let mut command = self.project_command();
-        command.args(["install", "--ignore-workspace"]);
-        run(&mut command)
+        self.install_project_with_flags(std::iter::empty::<&OsStr>())
+    }
+
+    /// Installs dependencies for only the configured project with additional CLI flags.
+    pub fn install_project_with_flags<I, S>(&self, flags: I) -> Result<(), PnpmError>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        let command = self
+            .project_command()
+            .args(["install", "--ignore-workspace"])
+            .args(flags);
+        run(command)
     }
 
     /// Installs dependencies for the configured project and its workspace.
-    ///
-    /// Runs plain `pnpm install` in the configured project directory. When the
-    /// project belongs to a workspace, pnpm selects the workspace root,
-    /// installs every project in the workspace, and runs the lifecycle scripts
-    /// of every project. Calling this method is the explicit opt-in to that
-    /// workspace-wide behaviour. Use [`install_project`](Pnpm::install_project)
-    /// to keep the install to one project.
     pub fn install_workspace(&self) -> Result<(), PnpmError> {
-        let mut command = self.project_command();
-        command.arg("install");
-        run(&mut command)
+        let command = self.project_command().arg("install");
+        run(command)
     }
 
     /// Lists dependencies for the configured project.
-    ///
-    /// Runs `pnpm list --depth 0 --json` in the configured project directory.
-    /// pnpm can report more than one project when a workspace is involved, so
-    /// the result keeps pnpm's project boundaries. Direct dependencies in the
-    /// `dependencies`, `devDependencies`, `optionalDependencies` and
-    /// `peerDependencies` sections are returned; transitive dependencies are
-    /// not.
     pub fn list_project(&self) -> Result<Vec<Project>, PnpmError> {
-        let mut command = self.project_command();
-        command.args(["list", "--depth", "0", "--json"]);
-        let value = run_json(&mut command)?;
+        let command = self
+            .project_command()
+            .args(["list", "--depth", "0", "--json"]);
+        let value = run_json(command)?;
         let projects = value.as_array().ok_or(PnpmError::InvalidOutput)?;
         projects.iter().map(parse_project).collect()
     }
 
     /// Searches the configured registry.
-    ///
-    /// Runs `pnpm search --json` with the query after `--`, so a query that
-    /// begins with a hyphen is still a search term. An empty or
-    /// whitespace-only query is rejected. `options.limit` becomes
-    /// `--search-limit`; `None` leaves pnpm's default in place. Search does
-    /// not use the configured project directory.
     pub fn search(
         &self,
         query: &str,
@@ -231,42 +255,43 @@ impl Pnpm {
         if query.trim().is_empty() || query.contains('\0') {
             return Err(PnpmError::InvalidQuery);
         }
-        let mut command = self.command();
-        command.args(["search", "--json"]);
+        let mut command = self.command().args(["search", "--json"]);
         if let Some(limit) = options.limit {
             if limit == 0 {
                 return Err(PnpmError::InvalidLimit);
             }
-            command.arg("--search-limit").arg(limit.to_string());
+            command = command.arg("--search-limit").arg(limit.to_string());
         }
-        command.arg("--").arg(query);
-        let value = run_json(&mut command)?;
+        command = command.arg("--").arg(query);
+        let value = run_json(command)?;
         let results = value.as_array().ok_or(PnpmError::InvalidOutput)?;
         results.iter().map(parse_search_result).collect()
     }
 }
 
-fn push_exactness(command: &mut Command, package: &PackageSpec) {
+fn with_exactness(command: Command, package: &PackageSpec) -> Command {
     if package.version().is_some() {
-        command.arg("--save-exact");
+        command.arg("--save-exact")
+    } else {
+        command
     }
 }
 
-fn run(command: &mut Command) -> Result<(), PnpmError> {
+fn run(command: Command) -> Result<(), PnpmError> {
     let output = command
         .stdin(Stdio::null())
         .stdout(Stdio::inherit())
         .stderr(Stdio::piped())
-        .output()
-        .map_err(PnpmError::Io)?;
+        .exec()
+        .map_err(|err| PnpmError::Io(exec_err_to_io(err)))?;
     check_status(output.status, output.stderr)
 }
 
-fn run_json(command: &mut Command) -> Result<Value, PnpmError> {
+fn run_json(command: Command) -> Result<Value, PnpmError> {
     let output = command
         .stdin(Stdio::null())
         .output()
-        .map_err(PnpmError::Io)?;
+        .map_err(|err| PnpmError::Io(exec_err_to_io(err)))?;
     check_status(output.status, output.stderr)?;
     serde_json::from_slice(&output.stdout).map_err(|_| PnpmError::InvalidOutput)
 }

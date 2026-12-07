@@ -13,9 +13,12 @@
 use std::error::Error;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Stdio};
+use std::process::{ExitStatus, Stdio};
 
+use neotales_exec::Command;
 use serde_json::Value;
+
+use crate::exec_err_to_io;
 
 /// Environment variables every wrapped operation sets.
 ///
@@ -81,7 +84,7 @@ impl Brew {
     fn operation_command(&self) -> Command {
         let mut command = self.command();
         for (key, value) in OPERATION_ENVIRONMENT {
-            command.env(key, value);
+            command = command.env(key, value);
         }
         command
     }
@@ -94,9 +97,10 @@ impl Brew {
     /// name when it reports one; a cask uses its full token when it reports
     /// one.
     pub fn installed(&self) -> Result<Installed, BrewError> {
-        let mut command = self.operation_command();
-        command.args(["info", "--json=v2", "--installed"]);
-        let value = run_json(&mut command)?;
+        let command = self
+            .operation_command()
+            .args(["info", "--json=v2", "--installed"]);
+        let value = run_json(command)?;
         parse_installed(&value)
     }
 
@@ -107,121 +111,159 @@ impl Brew {
     /// method does not filter them. Casks that Homebrew selects only with
     /// `--greedy` are not requested.
     pub fn outdated(&self) -> Result<Outdated, BrewError> {
-        let mut command = self.operation_command();
-        command.args(["outdated", "--json=v2"]);
-        let value = run_json(&mut command)?;
+        let command = self.operation_command().args(["outdated", "--json=v2"]);
+        let value = run_json(command)?;
         parse_outdated(&value)
     }
 
     /// Installs or checks the installation of one formula.
-    ///
-    /// Runs `brew install --formula --no-ask` with the formula name. Homebrew
-    /// selects the current version; this backend cannot request an arbitrary
-    /// version. The operation sets `HOMEBREW_NO_INSTALL_UPGRADE`, so an
-    /// already installed but outdated formula is not upgraded; call
-    /// [`upgrade_formula`](Brew::upgrade_formula) for that.
-    ///
-    /// Standard input is closed, so a prompt that reads standard input fails
-    /// instead of blocking. A program that opens the controlling terminal
-    /// directly can still block. The formula's build and install code runs
-    /// with the calling user's permissions.
     pub fn install_formula(&self, formula: &FormulaName) -> Result<(), BrewError> {
-        let mut command = self.operation_command();
-        command.env("HOMEBREW_NO_INSTALL_UPGRADE", "1");
-        command.args(["install", "--formula", "--no-ask"]);
-        command.arg(formula.as_str());
-        run(&mut command)
+        self.install_formula_with_flags(formula, std::iter::empty::<&str>())
+    }
+
+    /// Installs or checks the installation of one formula with extra CLI flags.
+    pub fn install_formula_with_flags<I, S>(
+        &self,
+        formula: &FormulaName,
+        flags: I,
+    ) -> Result<(), BrewError>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<std::ffi::OsStr>,
+    {
+        let command = self
+            .operation_command()
+            .env("HOMEBREW_NO_INSTALL_UPGRADE", "1")
+            .args(["install", "--formula", "--no-ask"])
+            .args(flags)
+            .arg(formula.as_str());
+        run(command)
     }
 
     /// Installs or checks the installation of one cask.
-    ///
-    /// Runs `brew install --cask --no-ask` with the cask token. The operation
-    /// sets `HOMEBREW_NO_INSTALL_UPGRADE`, so an already installed but
-    /// outdated cask is not upgraded; call
-    /// [`upgrade_cask`](Brew::upgrade_cask) for that.
-    ///
-    /// Standard input is closed. A prompt that reads standard input fails
-    /// instead of blocking; a program that opens the controlling terminal
-    /// directly can still block. A cask may require administrator approval,
-    /// and this backend does not elevate privileges. Use
-    /// [`command`](Brew::command) for an interactive install.
     pub fn install_cask(&self, cask: &CaskToken) -> Result<(), BrewError> {
-        let mut command = self.operation_command();
-        command.env("HOMEBREW_NO_INSTALL_UPGRADE", "1");
-        command.args(["install", "--cask", "--no-ask"]);
-        command.arg(cask.as_str());
-        run(&mut command)
+        self.install_cask_with_flags(cask, std::iter::empty::<&str>())
+    }
+
+    /// Installs or checks the installation of one cask with extra CLI flags.
+    pub fn install_cask_with_flags<I, S>(&self, cask: &CaskToken, flags: I) -> Result<(), BrewError>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<std::ffi::OsStr>,
+    {
+        let command = self
+            .operation_command()
+            .env("HOMEBREW_NO_INSTALL_UPGRADE", "1")
+            .args(["install", "--cask", "--no-ask"])
+            .args(flags)
+            .arg(cask.as_str());
+        run(command)
     }
 
     /// Uninstalls one formula.
-    ///
-    /// Runs `brew uninstall --formula` with the formula name. The operation
-    /// sets `HOMEBREW_NO_AUTOREMOVE`, so Homebrew's automatic removal of
-    /// unused formula dependencies is disabled. Configuration and cache files
-    /// are not promised to be removed.
     pub fn uninstall_formula(&self, formula: &FormulaName) -> Result<(), BrewError> {
-        let mut command = self.operation_command();
-        command.args(["uninstall", "--formula"]);
-        command.arg(formula.as_str());
-        run(&mut command)
+        self.uninstall_formula_with_flags(formula, std::iter::empty::<&str>())
+    }
+
+    /// Uninstalls one formula with extra CLI flags.
+    pub fn uninstall_formula_with_flags<I, S>(
+        &self,
+        formula: &FormulaName,
+        flags: I,
+    ) -> Result<(), BrewError>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<std::ffi::OsStr>,
+    {
+        let command = self
+            .operation_command()
+            .args(["uninstall", "--formula"])
+            .args(flags)
+            .arg(formula.as_str());
+        run(command)
     }
 
     /// Uninstalls one cask without zapping it.
-    ///
-    /// Runs `brew uninstall --cask` with the cask token. This is a plain
-    /// uninstall; it does not pass `--zap`, which can remove files shared with
-    /// other applications. The operation sets `HOMEBREW_NO_AUTOREMOVE`.
     pub fn uninstall_cask(&self, cask: &CaskToken) -> Result<(), BrewError> {
-        let mut command = self.operation_command();
-        command.args(["uninstall", "--cask"]);
-        command.arg(cask.as_str());
-        run(&mut command)
+        self.uninstall_cask_with_flags(cask, std::iter::empty::<&str>())
+    }
+
+    /// Uninstalls one cask without zapping it, passing extra CLI flags.
+    pub fn uninstall_cask_with_flags<I, S>(
+        &self,
+        cask: &CaskToken,
+        flags: I,
+    ) -> Result<(), BrewError>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<std::ffi::OsStr>,
+    {
+        let command = self
+            .operation_command()
+            .args(["uninstall", "--cask"])
+            .args(flags)
+            .arg(cask.as_str());
+        run(command)
     }
 
     /// Upgrades one installed formula.
-    ///
-    /// Runs `brew upgrade --formula --no-ask` with the formula name. Only the
-    /// named formula is requested, but Homebrew may upgrade dependencies it
-    /// needs. Homebrew does not upgrade a pinned formula. The operation sets
-    /// `HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK`, so unrelated outdated
-    /// dependents are not upgraded or reinstalled.
     pub fn upgrade_formula(&self, formula: &FormulaName) -> Result<(), BrewError> {
-        let mut command = self.operation_command();
-        command.args(["upgrade", "--formula", "--no-ask"]);
-        command.arg(formula.as_str());
-        run(&mut command)
+        self.upgrade_formula_with_flags(formula, std::iter::empty::<&str>())
+    }
+
+    /// Upgrades one installed formula with extra CLI flags.
+    pub fn upgrade_formula_with_flags<I, S>(
+        &self,
+        formula: &FormulaName,
+        flags: I,
+    ) -> Result<(), BrewError>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<std::ffi::OsStr>,
+    {
+        let command = self
+            .operation_command()
+            .args(["upgrade", "--formula", "--no-ask"])
+            .args(flags)
+            .arg(formula.as_str());
+        run(command)
     }
 
     /// Upgrades one installed cask.
-    ///
-    /// Runs `brew upgrade --cask --no-ask` with the cask token. Only the named
-    /// cask is requested, but Homebrew may install its dependencies. Homebrew
-    /// does not upgrade a pinned cask. The operation sets
-    /// `HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK`, so unrelated outdated
-    /// dependents are not upgraded or reinstalled.
     pub fn upgrade_cask(&self, cask: &CaskToken) -> Result<(), BrewError> {
-        let mut command = self.operation_command();
-        command.args(["upgrade", "--cask", "--no-ask"]);
-        command.arg(cask.as_str());
-        run(&mut command)
+        self.upgrade_cask_with_flags(cask, std::iter::empty::<&str>())
+    }
+
+    /// Upgrades one installed cask with extra CLI flags.
+    pub fn upgrade_cask_with_flags<I, S>(&self, cask: &CaskToken, flags: I) -> Result<(), BrewError>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<std::ffi::OsStr>,
+    {
+        let command = self
+            .operation_command()
+            .args(["upgrade", "--cask", "--no-ask"])
+            .args(flags)
+            .arg(cask.as_str());
+        run(command)
     }
 }
 
-fn run(command: &mut Command) -> Result<(), BrewError> {
+fn run(command: Command) -> Result<(), BrewError> {
     let output = command
         .stdin(Stdio::null())
         .stdout(Stdio::inherit())
         .stderr(Stdio::piped())
-        .output()
-        .map_err(BrewError::Io)?;
+        .exec()
+        .map_err(|err| BrewError::Io(exec_err_to_io(err)))?;
     check_status(output.status, output.stderr)
 }
 
-fn run_json(command: &mut Command) -> Result<Value, BrewError> {
+fn run_json(command: Command) -> Result<Value, BrewError> {
     let output = command
         .stdin(Stdio::null())
         .output()
-        .map_err(BrewError::Io)?;
+        .map_err(|err| BrewError::Io(exec_err_to_io(err)))?;
     check_status(output.status, output.stderr)?;
     serde_json::from_slice(&output.stdout).map_err(|_| BrewError::InvalidOutput)
 }

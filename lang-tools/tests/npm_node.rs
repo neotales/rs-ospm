@@ -1,12 +1,12 @@
 //! Verify Node runtime version reporting without a real Node installation.
-#![cfg(unix)]
+#![cfg(all(unix, feature = "npm"))]
 
-mod support;
+mod npm_support;
 
 use std::path::Path;
 
-use neotales_ospm_npm_cli::{NodeError, NodeRuntime};
-use support::{FakeProcess, with_node_retry};
+use neotales_ospm_lang_tools::npm::{NodeError, NodeRuntime};
+use npm_support::{FakeProcess, with_node_retry};
 
 #[test]
 fn default_executable_is_node_from_path() {

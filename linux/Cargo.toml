@@ -25,19 +25,20 @@ all = [
     "yum-cli",
 ]
 all-cli = ["apt-cli", "dnf-cli", "flatpak-cli", "pacman-cli", "yum-cli"]
-apt-cli = []
+apt-cli = ["dep:neotales-exec"]
 apt-native = ["dep:libloading"]
-aur = ["dep:reqwest", "dep:serde", "dep:serde_json"]
-dnf-cli = []
-flatpak-cli = []
+aur = ["dep:neotales-exec", "dep:reqwest", "dep:serde", "dep:serde_json"]
+dnf-cli = ["dep:neotales-exec"]
+flatpak-cli = ["dep:neotales-exec"]
 flatpak-native = ["dep:libloading"]
-pacman-cli = []
+pacman-cli = ["dep:neotales-exec"]
 pacman-native = ["dep:libloading"]
 rpm-native = ["dep:libloading"]
-yum-cli = []
+yum-cli = ["dep:neotales-exec"]
 
 [dependencies]
 libloading = { version = "0.8", optional = true }
+neotales-exec = { version = "0.0.0-alpha.3", optional = true }
 neotales-ospm-core = { path = "../core", version = "0.0.0-alpha.0" }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"], optional = true }
 serde = { version = "1", features = ["derive"], optional = true }

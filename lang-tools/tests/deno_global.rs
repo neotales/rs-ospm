@@ -1,15 +1,15 @@
 //! Global executable installation through a fake Deno process.
-#![cfg(unix)]
+#![cfg(all(unix, feature = "deno"))]
 
-mod support;
+mod deno_support;
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use neotales_ospm_deno_cli::{
+use deno_support::{FakeDeno, with_deno_retry};
+use neotales_ospm_lang_tools::deno::{
     Deno, DenoError, ExecutableName, GlobalTool, RegistryPackage, ScriptSource,
 };
-use support::{FakeDeno, with_deno_retry};
 use tempfile::TempDir;
 
 fn root(temp: &TempDir) -> PathBuf {

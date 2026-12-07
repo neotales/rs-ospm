@@ -10,9 +10,14 @@
 //! installed-package database, so the crate does not report installed
 //! versions, list commands, or remove them.
 use std::error::Error;
+use std::ffi::OsStr;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus};
+use std::process::ExitStatus;
+
+use neotales_exec::Command;
+
+use crate::exec_err_to_io;
 
 /// A Go toolchain invoked as an external process.
 ///
@@ -63,9 +68,7 @@ impl Go {
     /// directory, environment, or output handling before spawning it.
     pub fn command_for(&self, command: &GoCommand) -> Command {
         let argument = command.argument();
-        let mut process = self.command();
-        process.arg("install").arg(argument);
-        process
+        self.command().arg("install").arg(argument)
     }
 
     /// Installs the command with an explicit module version.
@@ -76,7 +79,22 @@ impl Go {
     /// captured standard error. The crate does not retry, elevate, or alter the
     /// caller's environment.
     pub fn install(&self, command: &GoCommand) -> Result<(), GoError> {
-        let output = self.command_for(command).output().map_err(GoError::Io)?;
+        self.install_with_flags(command, std::iter::empty::<&OsStr>())
+    }
+
+    /// Installs the command with an explicit module version and extra CLI flags.
+    pub fn install_with_flags<I, S>(&self, command: &GoCommand, flags: I) -> Result<(), GoError>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        let output = self
+            .command()
+            .arg("install")
+            .args(flags)
+            .arg(command.argument())
+            .output()
+            .map_err(|err| GoError::Io(exec_err_to_io(err)))?;
         if output.status.success() {
             Ok(())
         } else {

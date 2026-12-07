@@ -3,12 +3,15 @@ use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Output, Stdio};
+use std::process::{ExitStatus, Stdio};
 
+use neotales_exec::{Command, Output};
 use neotales_ospm_core::{
-    Install, IsInstalled, List, Package, PackageName, QueryOptions, Remove, Search, Update,
-    UpdateSources,
+    ActionOptions, Install, IsInstalled, List, Package, PackageName, QueryOptions, Remove, Search,
+    Update, UpdateSources,
 };
+
+use crate::exec_err_to_io;
 
 /// Scoop installation scope.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -110,28 +113,37 @@ impl Scoop {
         Command::new(&self.executable)
     }
 
-    fn run_scoped(&self, verb: &str, package: &PackageName) -> Result<(), ScoopError> {
-        let mut cmd = self.command();
-        cmd.arg(verb);
+    fn run_scoped(
+        &self,
+        verb: &str,
+        package: &PackageName,
+        options: &ActionOptions,
+    ) -> Result<(), ScoopError> {
+        reject_action_extra(options)?;
+        let mut cmd = self.command().arg(verb);
         if self.scope == ScoopScope::Global {
-            cmd.arg("--global");
+            cmd = cmd.arg("--global");
         }
-        cmd.arg(package.as_str());
+        cmd = cmd
+            .args(&options.flags)
+            .arg(package.as_str())
+            .stdin(Stdio::inherit())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::piped());
         check(
-            cmd.stdin(Stdio::inherit())
-                .stdout(Stdio::inherit())
-                .output()
-                .map_err(ScoopError::Io)?,
+            cmd.exec()
+                .map_err(|err| ScoopError::Io(exec_err_to_io(err)))?,
         )
     }
 
-    fn text_output(&self, args: &[&str]) -> Result<String, ScoopError> {
+    fn text_output(&self, args: &[&str], flags: &[String]) -> Result<String, ScoopError> {
         let output = self
             .command()
             .args(args)
+            .args(flags)
             .stdin(Stdio::null())
             .output()
-            .map_err(ScoopError::Io)?;
+            .map_err(|err| ScoopError::Io(exec_err_to_io(err)))?;
         check_capture(output)
     }
 }
@@ -139,38 +151,53 @@ impl Scoop {
 impl Install for Scoop {
     type Error = ScoopError;
 
-    fn install(&self, package: &PackageName) -> Result<(), Self::Error> {
-        self.run_scoped("install", package)
+    fn install_with_options(
+        &self,
+        package: &PackageName,
+        options: &ActionOptions,
+    ) -> Result<(), Self::Error> {
+        self.run_scoped("install", package, options)
     }
 }
 
 impl Remove for Scoop {
     type Error = ScoopError;
 
-    fn remove(&self, package: &PackageName) -> Result<(), Self::Error> {
-        self.run_scoped("uninstall", package)
+    fn remove_with_options(
+        &self,
+        package: &PackageName,
+        options: &ActionOptions,
+    ) -> Result<(), Self::Error> {
+        self.run_scoped("uninstall", package, options)
     }
 }
 
 impl Update for Scoop {
     type Error = ScoopError;
 
-    fn update(&self, package: &PackageName) -> Result<(), Self::Error> {
-        self.run_scoped("update", package)
+    fn update_with_options(
+        &self,
+        package: &PackageName,
+        options: &ActionOptions,
+    ) -> Result<(), Self::Error> {
+        self.run_scoped("update", package, options)
     }
 }
 
 impl UpdateSources for Scoop {
     type Error = ScoopError;
 
-    fn update_sources(&self) -> Result<(), Self::Error> {
+    fn update_sources_with_options(&self, options: &ActionOptions) -> Result<(), Self::Error> {
+        reject_action_extra(options)?;
         let output = self
             .command()
             .arg("update")
+            .args(&options.flags)
             .stdin(Stdio::inherit())
             .stdout(Stdio::inherit())
-            .output()
-            .map_err(ScoopError::Io)?;
+            .stderr(Stdio::piped())
+            .exec()
+            .map_err(|err| ScoopError::Io(exec_err_to_io(err)))?;
         check(output)
     }
 }
@@ -185,7 +212,7 @@ impl List for Scoop {
         if !query.is_empty() {
             args.push(query);
         }
-        let stdout = self.text_output(&args)?;
+        let stdout = self.text_output(&args, &options.flags)?;
         Ok(parse_whitespace_table(
             &stdout,
             query,
@@ -212,7 +239,7 @@ impl Search for Scoop {
     fn search(&self, query: &str, options: &QueryOptions) -> Result<Vec<Package>, Self::Error> {
         reject_extra(options)?;
         validate_query(query, false)?;
-        let stdout = self.text_output(&["search", query])?;
+        let stdout = self.text_output(&["search", query], &options.flags)?;
         Ok(parse_whitespace_table(
             &stdout,
             query,
@@ -223,6 +250,13 @@ impl Search for Scoop {
 }
 
 fn reject_extra(options: &QueryOptions) -> Result<(), ScoopError> {
+    if let Some(key) = options.extra.keys().next() {
+        return Err(ScoopError::UnsupportedOption(key.clone()));
+    }
+    Ok(())
+}
+
+fn reject_action_extra(options: &ActionOptions) -> Result<(), ScoopError> {
     if let Some(key) = options.extra.keys().next() {
         return Err(ScoopError::UnsupportedOption(key.clone()));
     }

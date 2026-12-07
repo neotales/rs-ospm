@@ -4,11 +4,15 @@ use std::error::Error;
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Output, Stdio};
+use std::process::{ExitStatus, Stdio};
 
+use neotales_exec::{Command, Output};
 use neotales_ospm_core::{
-    Install, IsInstalled, List, Package, PackageName, QueryOptions, Search, UpdateSources,
+    ActionOptions, Install, IsInstalled, List, Package, PackageName, QueryOptions, Search,
+    UpdateSources,
 };
+
+use crate::exec_err_to_io;
 
 /// Failure while invoking Haskell `cabal`.
 #[derive(Debug)]
@@ -120,26 +124,30 @@ impl Cabal {
 
     /// Installs a Hackage package pinned to `version` (`cabal install <pkg>-<ver>`).
     pub fn install_version(&self, package: &PackageName, version: &str) -> Result<(), CabalError> {
-        validate_version(version)?;
-        let spec = format!("{}-{version}", package.as_str());
-        self.run_install(&spec)
+        let options = ActionOptions::new().with_version(version);
+        self.install_with_options(package, &options)
     }
 
-    fn run_install(&self, spec: &str) -> Result<(), CabalError> {
-        let mut cmd = self.command();
-        cmd.arg("install");
+    fn run_install(&self, spec: &str, options: &ActionOptions) -> Result<(), CabalError> {
+        if let Some(key) = options.extra.keys().next() {
+            return Err(CabalError::UnsupportedOption(key.clone()));
+        }
+        let mut cmd = self.command().arg("install");
         if let Some(dir) = &self.install_dir {
-            cmd.arg(format!("--installdir={}", dir.display()));
+            cmd = cmd.arg(format!("--installdir={}", dir.display()));
         }
         if self.overwrite_always {
-            cmd.arg("--overwrite-policy=always");
+            cmd = cmd.arg("--overwrite-policy=always");
         }
-        cmd.arg(spec);
+        cmd = cmd
+            .args(&options.flags)
+            .arg(spec)
+            .stdin(Stdio::inherit())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::piped());
         check(
-            cmd.stdin(Stdio::inherit())
-                .stdout(Stdio::inherit())
-                .output()
-                .map_err(CabalError::Io)?,
+            cmd.exec()
+                .map_err(|err| CabalError::Io(exec_err_to_io(err)))?,
         )
     }
 }
@@ -147,22 +155,37 @@ impl Cabal {
 impl Install for Cabal {
     type Error = CabalError;
 
-    fn install(&self, package: &PackageName) -> Result<(), Self::Error> {
-        self.run_install(package.as_str())
+    fn install_with_options(
+        &self,
+        package: &PackageName,
+        options: &ActionOptions,
+    ) -> Result<(), Self::Error> {
+        let spec = if let Some(version) = &options.version {
+            validate_version(version)?;
+            format!("{}-{version}", package.as_str())
+        } else {
+            package.as_str().to_owned()
+        };
+        self.run_install(&spec, options)
     }
 }
 
 impl UpdateSources for Cabal {
     type Error = CabalError;
 
-    fn update_sources(&self) -> Result<(), Self::Error> {
+    fn update_sources_with_options(&self, options: &ActionOptions) -> Result<(), Self::Error> {
+        if let Some(key) = options.extra.keys().next() {
+            return Err(CabalError::UnsupportedOption(key.clone()));
+        }
         let output = self
             .command()
             .arg("update")
+            .args(&options.flags)
             .stdin(Stdio::inherit())
             .stdout(Stdio::inherit())
-            .output()
-            .map_err(CabalError::Io)?;
+            .stderr(Stdio::piped())
+            .exec()
+            .map_err(|err| CabalError::Io(exec_err_to_io(err)))?;
         check(output)
     }
 }
@@ -177,11 +200,13 @@ impl Search for Cabal {
         validate_query(query, false)?;
         let output = self
             .command()
-            .args(["list", "--simple-output", query])
+            .args(["list", "--simple-output"])
+            .args(&options.flags)
+            .arg(query)
             .env("LC_ALL", "C")
             .stdin(Stdio::null())
             .output()
-            .map_err(CabalError::Io)?;
+            .map_err(|err| CabalError::Io(exec_err_to_io(err)))?;
         let stdout = check_capture(output)?;
         Ok(parse_simple_list(&stdout, options.version.as_deref()))
     }

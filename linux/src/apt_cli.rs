@@ -6,12 +6,15 @@ use std::error::Error;
 use std::ffi::OsStr;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Output, Stdio};
+use std::process::{ExitStatus, Stdio};
 
+use neotales_exec::{Command, Output};
 use neotales_ospm_core::{
-    Install, InstallFile, List, Package, PackageName, Pin, QueryOptions, Remove, Search, Update,
-    UpdateSources,
+    ActionOptions, Install, InstallFile, List, Package, PackageName, Pin, QueryOptions, Remove,
+    Search, Update, UpdateSources,
 };
+
+use crate::exec_err_to_io;
 
 /// Failure while invoking the APT command-line fallback.
 #[derive(Debug)]
@@ -127,32 +130,31 @@ impl Apt {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
-        self.command().args(args).output()
+        self.command().args(args).output().map_err(exec_err_to_io)
     }
 
-    fn run(&self, action: &str, package: &PackageName) -> Result<(), PackageError> {
-        let output = self
-            .command()
-            .args([
-                OsStr::new(action),
-                OsStr::new("--"),
-                OsStr::new(package.as_str()),
-            ])
+    fn run(
+        &self,
+        args: &[&str],
+        options: &ActionOptions,
+        package: Option<&PackageName>,
+    ) -> Result<(), PackageError> {
+        validate_action_options(options)?;
+        let mut cmd = self.command().args(args).args(&options.flags);
+        if let Some(pkg) = package {
+            cmd = cmd.args(["--", pkg.as_str()]);
+        }
+        self.interactive(cmd)
+    }
+
+    fn interactive(&self, command: Command) -> Result<(), PackageError> {
+        let output = command
             .stdin(Stdio::inherit())
             .stdout(Stdio::inherit())
-            .output()
-            .map_err(PackageError::Io)?;
+            .stderr(Stdio::piped())
+            .exec()
+            .map_err(|err| PackageError::Io(exec_err_to_io(err)))?;
         check(output)
-    }
-
-    fn interactive(&self, command: &mut Command) -> Result<(), PackageError> {
-        check(
-            command
-                .stdin(Stdio::inherit())
-                .stdout(Stdio::inherit())
-                .output()
-                .map_err(PackageError::Io)?,
-        )
     }
 }
 
@@ -170,59 +172,99 @@ fn check(output: Output) -> Result<(), PackageError> {
 impl Install for Apt {
     type Error = PackageError;
 
-    fn install(&self, package: &PackageName) -> Result<(), PackageError> {
-        self.run("install", package)
+    fn install_with_options(
+        &self,
+        package: &PackageName,
+        options: &ActionOptions,
+    ) -> Result<(), PackageError> {
+        self.run(&["install"], options, Some(package))
     }
 }
 
 impl Remove for Apt {
     type Error = PackageError;
 
-    fn remove(&self, package: &PackageName) -> Result<(), PackageError> {
-        self.run("remove", package)
+    fn remove_with_options(
+        &self,
+        package: &PackageName,
+        options: &ActionOptions,
+    ) -> Result<(), PackageError> {
+        self.run(&["remove"], options, Some(package))
     }
 }
 
 impl Update for Apt {
     type Error = PackageError;
-    fn update(&self, package: &PackageName) -> Result<(), Self::Error> {
-        self.interactive(
-            self.command()
-                .args(["install", "--only-upgrade", "--", package.as_str()]),
-        )
+    fn update_with_options(
+        &self,
+        package: &PackageName,
+        options: &ActionOptions,
+    ) -> Result<(), Self::Error> {
+        self.run(&["install", "--only-upgrade"], options, Some(package))
     }
 }
 
 impl UpdateSources for Apt {
     type Error = PackageError;
-    fn update_sources(&self) -> Result<(), Self::Error> {
-        self.interactive(self.command().arg("update"))
+    fn update_sources_with_options(&self, options: &ActionOptions) -> Result<(), Self::Error> {
+        self.run(&["update"], options, None)
     }
 }
 
 impl Pin for Apt {
     type Error = PackageError;
-    fn pin(&self, package: &PackageName) -> Result<(), Self::Error> {
-        self.interactive(Command::new(&self.apt_mark).args(["hold", "--", package.as_str()]))
+    fn pin_with_options(
+        &self,
+        package: &PackageName,
+        options: &ActionOptions,
+    ) -> Result<(), Self::Error> {
+        validate_action_options(options)?;
+        self.interactive(
+            Command::new(&self.apt_mark)
+                .arg("hold")
+                .args(&options.flags)
+                .args(["--", package.as_str()]),
+        )
     }
-    fn unpin(&self, package: &PackageName) -> Result<(), Self::Error> {
-        self.interactive(Command::new(&self.apt_mark).args(["unhold", "--", package.as_str()]))
+    fn unpin_with_options(
+        &self,
+        package: &PackageName,
+        options: &ActionOptions,
+    ) -> Result<(), Self::Error> {
+        validate_action_options(options)?;
+        self.interactive(
+            Command::new(&self.apt_mark)
+                .arg("unhold")
+                .args(&options.flags)
+                .args(["--", package.as_str()]),
+        )
     }
 }
 
 impl InstallFile for Apt {
     type Error = PackageError;
-    fn install_file(&self, path: &Path) -> Result<(), Self::Error> {
+    fn install_file_with_options(
+        &self,
+        path: &Path,
+        options: &ActionOptions,
+    ) -> Result<(), Self::Error> {
+        validate_action_options(options)?;
         let absolute = std::fs::canonicalize(path).map_err(PackageError::Io)?;
-        self.interactive(self.command().args(["install", "--"]).arg(absolute))
+        self.interactive(
+            self.command()
+                .arg("install")
+                .args(&options.flags)
+                .arg("--")
+                .arg(absolute),
+        )
     }
 }
 
-fn text_output(command: &mut Command) -> Result<String, PackageError> {
+fn text_output(command: Command) -> Result<String, PackageError> {
     let output = command
         .env("LC_ALL", "C")
         .output()
-        .map_err(PackageError::Io)?;
+        .map_err(|err| PackageError::Io(exec_err_to_io(err)))?;
     if !output.status.success() {
         return Err(PackageError::CommandFailed {
             status: output.status,
@@ -236,10 +278,14 @@ impl List for Apt {
     type Error = PackageError;
     fn list(&self, query: &str, options: &QueryOptions) -> Result<Vec<Package>, Self::Error> {
         validate_options(options)?;
-        let output = text_output(Command::new(&self.dpkg_query).args([
-            "--show",
-            "--showformat=${binary:Package}\\t${Version}\\t${db:Status-Status}\\n",
-        ]))?;
+        let output = text_output(
+            Command::new(&self.dpkg_query)
+                .args([
+                    "--show",
+                    "--showformat=${binary:Package}\\t${Version}\\t${db:Status-Status}\\n",
+                ])
+                .args(&options.flags),
+        )?;
         let mut packages = Vec::new();
         for line in output.lines() {
             let mut fields = line.split('\t');
@@ -278,7 +324,12 @@ impl Search for Apt {
         if query.is_empty() || query.contains('\0') {
             return Err(PackageError::InvalidQuery);
         }
-        let output = text_output(Command::new(&self.apt_cache).args(["search", "--", query]))?;
+        let output = text_output(
+            Command::new(&self.apt_cache)
+                .arg("search")
+                .args(&options.flags)
+                .args(["--", query]),
+        )?;
         let mut names = Vec::new();
         for line in output.lines() {
             let (name, _) = line.split_once(" - ").ok_or(PackageError::InvalidOutput)?;
@@ -290,11 +341,12 @@ impl Search for Apt {
         }
         let mut command = Command::new(&self.apt_cache);
         if options.version.is_none() {
-            command.arg("--no-all-versions");
+            command = command.arg("--no-all-versions");
         }
-        command.args(["show", "--"]);
-        command.args(names.iter().map(PackageName::as_str));
-        let details = text_output(&mut command)?;
+        command = command
+            .args(["show", "--"])
+            .args(names.iter().map(PackageName::as_str));
+        let details = text_output(command)?;
         let mut packages = parse_details(&details)?;
         if let Some(version) = &options.version {
             packages.retain(|package| &package.version == version);
@@ -304,6 +356,13 @@ impl Search for Apt {
 }
 
 fn validate_options(options: &QueryOptions) -> Result<(), PackageError> {
+    if let Some(key) = options.extra.keys().next() {
+        return Err(PackageError::UnsupportedOption(key.clone()));
+    }
+    Ok(())
+}
+
+fn validate_action_options(options: &ActionOptions) -> Result<(), PackageError> {
     if let Some(key) = options.extra.keys().next() {
         return Err(PackageError::UnsupportedOption(key.clone()));
     }

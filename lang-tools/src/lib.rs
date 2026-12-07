@@ -12,6 +12,8 @@ pub mod cabal;
 pub mod cargo;
 #[cfg(feature = "composer")]
 pub mod composer;
+#[cfg(feature = "deno")]
+pub mod deno;
 #[cfg(feature = "dotnet")]
 pub mod dotnet;
 #[cfg(feature = "gem")]
@@ -26,9 +28,21 @@ pub mod luarocks;
 pub mod mint;
 #[cfg(feature = "mix")]
 pub mod mix;
+#[cfg(feature = "npm")]
+pub mod npm;
 #[cfg(feature = "pnpm")]
 pub mod pnpm;
 #[cfg(feature = "rv")]
 pub mod rv;
 #[cfg(feature = "uv")]
 pub mod uv;
+
+#[allow(dead_code)]
+pub(crate) fn exec_err_to_io(err: neotales_exec::Error) -> std::io::Error {
+    match err {
+        neotales_exec::Error::Spawn { source, .. } | neotales_exec::Error::Wait { source, .. } => {
+            source
+        }
+        other => std::io::Error::other(other),
+    }
+}

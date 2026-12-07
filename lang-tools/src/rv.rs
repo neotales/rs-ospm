@@ -3,10 +3,15 @@ use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Output, Stdio};
+use std::process::{ExitStatus, Stdio};
 
-use neotales_ospm_core::{Install, IsInstalled, List, Package, PackageName, QueryOptions, Remove};
+use neotales_exec::{Command, Output};
+use neotales_ospm_core::{
+    ActionOptions, Install, IsInstalled, List, Package, PackageName, QueryOptions, Remove,
+};
 use serde_json::Value;
+
+use crate::exec_err_to_io;
 
 /// Failure while invoking Spinel `rv tool`.
 #[derive(Debug)]
@@ -97,36 +102,59 @@ impl RvTool {
 
     /// Installs a Ruby gem CLI tool pinned to `version` (`rv tool install <gem>@<version>`).
     pub fn install_version(&self, package: &PackageName, version: &str) -> Result<(), RvError> {
-        validate_version(version)?;
-        let spec = format!("{}@{}", package.as_str(), version);
-        self.run_tool(&["install", &spec])
+        let options = ActionOptions::new().with_version(version);
+        self.install_with_options(package, &options)
     }
 
-    fn run_tool(&self, args: &[&str]) -> Result<(), RvError> {
-        let mut cmd = self.command();
-        cmd.arg("tool").args(args);
-        check(
-            cmd.stdin(Stdio::inherit())
-                .stdout(Stdio::inherit())
-                .output()
-                .map_err(RvError::Io)?,
-        )
+    fn run_tool(&self, args: &[&str], flags: &[String], target: &str) -> Result<(), RvError> {
+        let output = self
+            .command()
+            .arg("tool")
+            .args(args)
+            .args(flags)
+            .arg(target)
+            .stdin(Stdio::inherit())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::piped())
+            .exec()
+            .map_err(|err| RvError::Io(exec_err_to_io(err)))?;
+        check(output)
     }
 }
 
 impl Install for RvTool {
     type Error = RvError;
 
-    fn install(&self, package: &PackageName) -> Result<(), Self::Error> {
-        self.run_tool(&["install", package.as_str()])
+    fn install_with_options(
+        &self,
+        package: &PackageName,
+        options: &ActionOptions,
+    ) -> Result<(), Self::Error> {
+        if let Some(key) = options.extra.keys().next() {
+            return Err(RvError::UnsupportedOption(key.clone()));
+        }
+        let spec = if let Some(version) = &options.version {
+            validate_version(version)?;
+            format!("{}@{version}", package.as_str())
+        } else {
+            package.as_str().to_owned()
+        };
+        self.run_tool(&["install"], &options.flags, &spec)
     }
 }
 
 impl Remove for RvTool {
     type Error = RvError;
 
-    fn remove(&self, package: &PackageName) -> Result<(), Self::Error> {
-        self.run_tool(&["uninstall", package.as_str()])
+    fn remove_with_options(
+        &self,
+        package: &PackageName,
+        options: &ActionOptions,
+    ) -> Result<(), Self::Error> {
+        if let Some(key) = options.extra.keys().next() {
+            return Err(RvError::UnsupportedOption(key.clone()));
+        }
+        self.run_tool(&["uninstall"], &options.flags, package.as_str())
     }
 }
 
@@ -141,11 +169,12 @@ impl List for RvTool {
         let output = self
             .command()
             .args(["tool", "list", "--format", "json"])
+            .args(&options.flags)
             .env("NO_COLOR", "1")
             .env("LC_ALL", "C")
             .stdin(Stdio::null())
             .output()
-            .map_err(RvError::Io)?;
+            .map_err(|err| RvError::Io(exec_err_to_io(err)))?;
         let stdout = check_capture(output)?;
         Ok(parse_rv_tool_list(
             &stdout,

@@ -17,6 +17,7 @@ all = [
     "cabal",
     "cargo",
     "composer",
+    "deno",
     "dotnet",
     "gem",
     "go",
@@ -24,6 +25,7 @@ all = [
     "luarocks",
     "mint",
     "mix",
+    "npm",
     "pnpm",
     "rv",
     "uv",
@@ -32,23 +34,29 @@ bun = ["dep:serde_json"]
 cabal = []
 cargo = []
 composer = ["dep:serde", "dep:serde_json"]
+deno = []
 dotnet = []
 gem = []
 go = []
 jbang = []
-js = ["bun", "pnpm"]
+js = ["bun", "deno", "npm", "pnpm"]
 luarocks = []
 mint = []
 mix = []
+npm = []
 pnpm = ["dep:serde_json"]
 ruby = ["gem", "rv"]
 rv = ["dep:serde_json"]
 uv = []
 
 [dependencies]
+neotales-exec = "0.0.0-alpha.3"
 neotales-ospm-core = { path = "../core", version = "0.0.0-alpha.0" }
 serde = { version = "1", features = ["derive"], optional = true }
 serde_json = { version = "1", optional = true }
+
+[dev-dependencies]
+tempfile = "3"
 
 [lints]
 workspace = true

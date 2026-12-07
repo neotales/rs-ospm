@@ -3,11 +3,15 @@ use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Output, Stdio};
+use std::process::{ExitStatus, Stdio};
 
+use neotales_exec::{Command, Output};
 use neotales_ospm_core::{
-    Install, IsInstalled, List, Package, PackageName, QueryOptions, Remove, Search, Update,
+    ActionOptions, Install, IsInstalled, List, Package, PackageName, QueryOptions, Remove, Search,
+    Update,
 };
+
+use crate::exec_err_to_io;
 
 /// Failure while invoking RubyGems (`gem`).
 #[derive(Debug)]
@@ -106,29 +110,19 @@ impl Gem {
 
     /// Installs `package` pinned to an exact `version` (`gem install [--user-install] --no-document -v <v> <pkg>`).
     pub fn install_version(&self, package: &PackageName, version: &str) -> Result<(), GemError> {
-        validate_version(version)?;
-        let mut cmd = self.command();
-        cmd.arg("install");
-        if self.user_install {
-            cmd.arg("--user-install");
-        }
-        cmd.args(["--no-document", "-v", version, package.as_str()]);
-        check(
-            cmd.stdin(Stdio::inherit())
-                .stdout(Stdio::inherit())
-                .output()
-                .map_err(GemError::Io)?,
-        )
+        let options = ActionOptions::new().with_version(version);
+        self.install_with_options(package, &options)
     }
 
-    fn text_output(&self, args: &[&str]) -> Result<String, GemError> {
+    fn text_output(&self, args: &[&str], flags: &[String]) -> Result<String, GemError> {
         let output = self
             .command()
             .args(args)
+            .args(flags)
             .env("LC_ALL", "C")
             .stdin(Stdio::null())
             .output()
-            .map_err(GemError::Io)?;
+            .map_err(|err| GemError::Io(exec_err_to_io(err)))?;
         check_capture(output)
     }
 }
@@ -136,18 +130,32 @@ impl Gem {
 impl Install for Gem {
     type Error = GemError;
 
-    fn install(&self, package: &PackageName) -> Result<(), Self::Error> {
-        let mut cmd = self.command();
-        cmd.arg("install");
-        if self.user_install {
-            cmd.arg("--user-install");
+    fn install_with_options(
+        &self,
+        package: &PackageName,
+        options: &ActionOptions,
+    ) -> Result<(), Self::Error> {
+        if let Some(key) = options.extra.keys().next() {
+            return Err(GemError::UnsupportedOption(key.clone()));
         }
-        cmd.args(["--no-document", package.as_str()]);
+        let mut cmd = self.command().arg("install");
+        if self.user_install {
+            cmd = cmd.arg("--user-install");
+        }
+        cmd = cmd.arg("--no-document");
+        if let Some(version) = &options.version {
+            validate_version(version)?;
+            cmd = cmd.args(["-v", version]);
+        }
+        cmd = cmd
+            .args(&options.flags)
+            .arg(package.as_str())
+            .stdin(Stdio::inherit())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::piped());
         check(
-            cmd.stdin(Stdio::inherit())
-                .stdout(Stdio::inherit())
-                .output()
-                .map_err(GemError::Io)?,
+            cmd.exec()
+                .map_err(|err| GemError::Io(exec_err_to_io(err)))?,
         )
     }
 }
@@ -155,14 +163,24 @@ impl Install for Gem {
 impl Remove for Gem {
     type Error = GemError;
 
-    fn remove(&self, package: &PackageName) -> Result<(), Self::Error> {
+    fn remove_with_options(
+        &self,
+        package: &PackageName,
+        options: &ActionOptions,
+    ) -> Result<(), Self::Error> {
+        if let Some(key) = options.extra.keys().next() {
+            return Err(GemError::UnsupportedOption(key.clone()));
+        }
         let output = self
             .command()
-            .args(["uninstall", "--all", "--executables", package.as_str()])
+            .args(["uninstall", "--all", "--executables"])
+            .args(&options.flags)
+            .arg(package.as_str())
             .stdin(Stdio::inherit())
             .stdout(Stdio::inherit())
-            .output()
-            .map_err(GemError::Io)?;
+            .stderr(Stdio::piped())
+            .exec()
+            .map_err(|err| GemError::Io(exec_err_to_io(err)))?;
         check(output)
     }
 }
@@ -170,18 +188,28 @@ impl Remove for Gem {
 impl Update for Gem {
     type Error = GemError;
 
-    fn update(&self, package: &PackageName) -> Result<(), Self::Error> {
-        let mut cmd = self.command();
-        cmd.arg("update");
-        if self.user_install {
-            cmd.arg("--user-install");
+    fn update_with_options(
+        &self,
+        package: &PackageName,
+        options: &ActionOptions,
+    ) -> Result<(), Self::Error> {
+        if let Some(key) = options.extra.keys().next() {
+            return Err(GemError::UnsupportedOption(key.clone()));
         }
-        cmd.args(["--no-document", package.as_str()]);
+        let mut cmd = self.command().arg("update");
+        if self.user_install {
+            cmd = cmd.arg("--user-install");
+        }
+        cmd = cmd
+            .arg("--no-document")
+            .args(&options.flags)
+            .arg(package.as_str())
+            .stdin(Stdio::inherit())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::piped());
         check(
-            cmd.stdin(Stdio::inherit())
-                .stdout(Stdio::inherit())
-                .output()
-                .map_err(GemError::Io)?,
+            cmd.exec()
+                .map_err(|err| GemError::Io(exec_err_to_io(err)))?,
         )
     }
 }
@@ -194,7 +222,7 @@ impl List for Gem {
             return Err(GemError::UnsupportedOption(key.clone()));
         }
         validate_query(query, true)?;
-        let stdout = self.text_output(&["list", "--local"])?;
+        let stdout = self.text_output(&["list", "--local"], &options.flags)?;
         Ok(parse_gem_list(&stdout, query, options.version.as_deref()))
     }
 }
@@ -218,7 +246,7 @@ impl Search for Gem {
             return Err(GemError::UnsupportedOption(key.clone()));
         }
         validate_query(query, false)?;
-        let stdout = self.text_output(&["search", "--remote", query])?;
+        let stdout = self.text_output(&["search", "--remote", query], &options.flags)?;
         Ok(parse_gem_list(&stdout, "", options.version.as_deref()))
     }
 }

@@ -4,7 +4,7 @@
 
 mod support;
 
-use neotales_ospm_core::{Install, IsInstalled, List, PackageName, Remove};
+use neotales_ospm_core::{ActionOptions, Install, IsInstalled, List, PackageName, Remove};
 use neotales_ospm_lang_tools::cargo::{Cargo, CargoError};
 use support::{FakeCargo, with_retry};
 
@@ -89,4 +89,43 @@ fn command_does_not_apply_the_install_root() {
     let command = cargo.command();
     assert_eq!(command.get_program(), fake.executable().as_os_str());
     assert_eq!(command.get_args().count(), 0);
+}
+
+#[test]
+fn install_with_options_passes_extra_flags_and_fires_exec_logger() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    let fake = FakeCargo::new("", "", 0);
+    let cargo = Cargo::with_executable(fake.executable());
+    let seen = Arc::new(AtomicUsize::new(0));
+    let seen_ref = Arc::clone(&seen);
+    let expected_prog = fake.executable().to_path_buf();
+    let handle = neotales_exec::add_logger(move |view: &neotales_exec::CommandView| {
+        if view.program == expected_prog.as_os_str() {
+            seen_ref.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+
+    let options = ActionOptions::new()
+        .with_version("1.2.3")
+        .with_flags(["--locked", "--no-default-features"]);
+    with_retry(|| cargo.install_with_options(&package("ripgrep"), &options)).unwrap();
+    handle.detach();
+
+    assert_eq!(
+        fake.args(),
+        vec![
+            "install",
+            "--version",
+            "1.2.3",
+            "--locked",
+            "--no-default-features",
+            "--",
+            "ripgrep"
+        ]
+    );
+    assert!(seen.load(Ordering::SeqCst) >= 1);
 }

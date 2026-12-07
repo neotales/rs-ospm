@@ -3,14 +3,17 @@
 use std::error::Error;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus};
+use std::process::{ExitStatus, Stdio};
 
-use crate::capture::{self, CaptureError};
+use neotales_exec::{Command, OutputStream};
+
+use super::MAX_STREAM_BYTES;
+use crate::exec_err_to_io;
 
 /// A Node.js runtime invoked as an external process.
 ///
 /// This type reports the runtime version. It does not install packages,
-/// manage Node versions, or imply that npm is available. Use [`crate::Npm`]
+/// manage Node versions, or imply that npm is available. Use [`crate::npm::Npm`]
 /// for npm operations.
 #[derive(Clone, Debug)]
 pub struct NodeRuntime {
@@ -60,14 +63,25 @@ impl NodeRuntime {
     /// The process receives no interactive standard input, and both streams are
     /// captured with the same per-stream limit as npm commands.
     pub fn version(&self) -> Result<String, NodeError> {
-        let mut command = self.command();
-        command.arg("--version");
-        let output = capture::run(command).map_err(|error| match error {
-            CaptureError::Io(error) => NodeError::Io(error),
-            CaptureError::OutputTooLarge { stream, limit } => {
-                NodeError::OutputTooLarge { stream, limit }
-            }
-        })?;
+        let output = self
+            .command()
+            .arg("--version")
+            .stdin(Stdio::null())
+            .max_output_bytes(MAX_STREAM_BYTES)
+            .fail_on_output_limit(true)
+            .output()
+            .map_err(|error| match error {
+                neotales_exec::Error::OutputTooLarge { stream, limit, .. } => {
+                    NodeError::OutputTooLarge {
+                        stream: match stream {
+                            OutputStream::Stdout => "stdout",
+                            OutputStream::Stderr => "stderr",
+                        },
+                        limit,
+                    }
+                }
+                other => NodeError::Io(exec_err_to_io(other)),
+            })?;
         if !output.status.success() {
             return Err(NodeError::Exit {
                 status: output.status,

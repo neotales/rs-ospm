@@ -3,12 +3,15 @@ use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Output, Stdio};
+use std::process::{ExitStatus, Stdio};
 
+use neotales_exec::{Command, Output};
 use neotales_ospm_core::{
-    Install, IsInstalled, List, Package, PackageName, QueryOptions, Remove, Search, Update,
-    UpdateSources,
+    ActionOptions, Install, IsInstalled, List, Package, PackageName, QueryOptions, Remove, Search,
+    Update, UpdateSources,
 };
+
+use crate::exec_err_to_io;
 
 /// WinGet installation scope.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -137,39 +140,18 @@ impl Winget {
 
     /// Installs an exact package ID pinned to `version`.
     pub fn install_version(&self, package: &PackageName, version: &str) -> Result<(), WingetError> {
-        if version.trim().is_empty()
-            || version.starts_with('-')
-            || version.chars().any(|c| c.is_whitespace() || c.is_control())
-        {
-            return Err(WingetError::InvalidVersion);
-        }
-        let mut cmd = self.command();
-        cmd.args(["install", "--exact", "--id", package.as_str()]);
-        if self.accept_agreements {
-            cmd.args(["--accept-package-agreements", "--accept-source-agreements"]);
-        }
-        if self.disable_interactivity {
-            cmd.arg("--disable-interactivity");
-        }
-        if let Some(scope) = self.scope {
-            cmd.args(["--scope", scope.as_arg()]);
-        }
-        cmd.args(["--version", version]);
-        check(
-            cmd.stdin(Stdio::inherit())
-                .stdout(Stdio::inherit())
-                .output()
-                .map_err(WingetError::Io)?,
-        )
+        let options = ActionOptions::new().with_version(version);
+        self.install_with_options(package, &options)
     }
 
-    fn text_output(&self, args: &[&str]) -> Result<String, WingetError> {
+    fn text_output(&self, args: &[&str], flags: &[String]) -> Result<String, WingetError> {
         let output = self
             .command()
             .args(args)
+            .args(flags)
             .stdin(Stdio::null())
             .output()
-            .map_err(WingetError::Io)?;
+            .map_err(|err| WingetError::Io(exec_err_to_io(err)))?;
         check_capture(output)
     }
 }
@@ -177,23 +159,36 @@ impl Winget {
 impl Install for Winget {
     type Error = WingetError;
 
-    fn install(&self, package: &PackageName) -> Result<(), Self::Error> {
-        let mut cmd = self.command();
-        cmd.args(["install", "--exact", "--id", package.as_str()]);
+    fn install_with_options(
+        &self,
+        package: &PackageName,
+        options: &ActionOptions,
+    ) -> Result<(), Self::Error> {
+        reject_action_extra(options)?;
+        let mut cmd = self
+            .command()
+            .args(["install", "--exact", "--id", package.as_str()]);
         if self.accept_agreements {
-            cmd.args(["--accept-package-agreements", "--accept-source-agreements"]);
+            cmd = cmd.args(["--accept-package-agreements", "--accept-source-agreements"]);
         }
         if self.disable_interactivity {
-            cmd.arg("--disable-interactivity");
+            cmd = cmd.arg("--disable-interactivity");
         }
         if let Some(scope) = self.scope {
-            cmd.args(["--scope", scope.as_arg()]);
+            cmd = cmd.args(["--scope", scope.as_arg()]);
         }
+        if let Some(version) = &options.version {
+            validate_version(version)?;
+            cmd = cmd.args(["--version", version]);
+        }
+        cmd = cmd
+            .args(&options.flags)
+            .stdin(Stdio::inherit())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::piped());
         check(
-            cmd.stdin(Stdio::inherit())
-                .stdout(Stdio::inherit())
-                .output()
-                .map_err(WingetError::Io)?,
+            cmd.exec()
+                .map_err(|err| WingetError::Io(exec_err_to_io(err)))?,
         )
     }
 }
@@ -201,17 +196,26 @@ impl Install for Winget {
 impl Remove for Winget {
     type Error = WingetError;
 
-    fn remove(&self, package: &PackageName) -> Result<(), Self::Error> {
-        let mut cmd = self.command();
-        cmd.args(["uninstall", "--exact", "--id", package.as_str()]);
+    fn remove_with_options(
+        &self,
+        package: &PackageName,
+        options: &ActionOptions,
+    ) -> Result<(), Self::Error> {
+        reject_action_extra(options)?;
+        let mut cmd = self
+            .command()
+            .args(["uninstall", "--exact", "--id", package.as_str()]);
         if self.disable_interactivity {
-            cmd.arg("--disable-interactivity");
+            cmd = cmd.arg("--disable-interactivity");
         }
+        cmd = cmd
+            .args(&options.flags)
+            .stdin(Stdio::inherit())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::piped());
         check(
-            cmd.stdin(Stdio::inherit())
-                .stdout(Stdio::inherit())
-                .output()
-                .map_err(WingetError::Io)?,
+            cmd.exec()
+                .map_err(|err| WingetError::Io(exec_err_to_io(err)))?,
         )
     }
 }
@@ -219,20 +223,29 @@ impl Remove for Winget {
 impl Update for Winget {
     type Error = WingetError;
 
-    fn update(&self, package: &PackageName) -> Result<(), Self::Error> {
-        let mut cmd = self.command();
-        cmd.args(["upgrade", "--exact", "--id", package.as_str()]);
+    fn update_with_options(
+        &self,
+        package: &PackageName,
+        options: &ActionOptions,
+    ) -> Result<(), Self::Error> {
+        reject_action_extra(options)?;
+        let mut cmd = self
+            .command()
+            .args(["upgrade", "--exact", "--id", package.as_str()]);
         if self.accept_agreements {
-            cmd.args(["--accept-package-agreements", "--accept-source-agreements"]);
+            cmd = cmd.args(["--accept-package-agreements", "--accept-source-agreements"]);
         }
         if self.disable_interactivity {
-            cmd.arg("--disable-interactivity");
+            cmd = cmd.arg("--disable-interactivity");
         }
+        cmd = cmd
+            .args(&options.flags)
+            .stdin(Stdio::inherit())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::piped());
         check(
-            cmd.stdin(Stdio::inherit())
-                .stdout(Stdio::inherit())
-                .output()
-                .map_err(WingetError::Io)?,
+            cmd.exec()
+                .map_err(|err| WingetError::Io(exec_err_to_io(err)))?,
         )
     }
 }
@@ -240,14 +253,17 @@ impl Update for Winget {
 impl UpdateSources for Winget {
     type Error = WingetError;
 
-    fn update_sources(&self) -> Result<(), Self::Error> {
+    fn update_sources_with_options(&self, options: &ActionOptions) -> Result<(), Self::Error> {
+        reject_action_extra(options)?;
         let output = self
             .command()
             .args(["source", "update"])
+            .args(&options.flags)
             .stdin(Stdio::inherit())
             .stdout(Stdio::inherit())
-            .output()
-            .map_err(WingetError::Io)?;
+            .stderr(Stdio::piped())
+            .exec()
+            .map_err(|err| WingetError::Io(exec_err_to_io(err)))?;
         check(output)
     }
 }
@@ -266,7 +282,7 @@ impl List for Winget {
             args.push("--query");
             args.push(query);
         }
-        let stdout = self.text_output(&args)?;
+        let stdout = self.text_output(&args, &options.flags)?;
         Ok(parse_whitespace_table(
             &stdout,
             query,
@@ -283,7 +299,7 @@ impl IsInstalled for Winget {
         if self.accept_agreements {
             args.push("--accept-source-agreements");
         }
-        let stdout = self.text_output(&args)?;
+        let stdout = self.text_output(&args, &[])?;
         Ok(stdout.lines().any(|line| line.contains(package.as_str())))
     }
 }
@@ -298,7 +314,7 @@ impl Search for Winget {
         if self.accept_agreements {
             args.push("--accept-source-agreements");
         }
-        let stdout = self.text_output(&args)?;
+        let stdout = self.text_output(&args, &options.flags)?;
         Ok(parse_whitespace_table(
             &stdout,
             query,
@@ -310,6 +326,23 @@ impl Search for Winget {
 fn reject_extra(options: &QueryOptions) -> Result<(), WingetError> {
     if let Some(key) = options.extra.keys().next() {
         return Err(WingetError::UnsupportedOption(key.clone()));
+    }
+    Ok(())
+}
+
+fn reject_action_extra(options: &ActionOptions) -> Result<(), WingetError> {
+    if let Some(key) = options.extra.keys().next() {
+        return Err(WingetError::UnsupportedOption(key.clone()));
+    }
+    Ok(())
+}
+
+fn validate_version(version: &str) -> Result<(), WingetError> {
+    if version.trim().is_empty()
+        || version.starts_with('-')
+        || version.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(WingetError::InvalidVersion);
     }
     Ok(())
 }

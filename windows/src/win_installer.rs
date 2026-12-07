@@ -5,9 +5,11 @@ use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::Stdio;
 #[cfg(feature = "installers-https")]
 use std::time::Duration;
+
+use neotales_exec::{Command, Output};
 
 #[cfg(feature = "installers-https")]
 use reqwest::StatusCode;
@@ -1083,25 +1085,21 @@ fn hex_lower(bytes: &[u8]) -> String {
 }
 
 fn run_planned(plan: &PlannedCommand) -> Result<Output, Error> {
-    let mut cmd = Command::new(&plan.program);
-    cmd.args(&plan.args);
+    let mut cmd = Command::new(&plan.program).args(&plan.args);
     if let Some(dir) = &plan.nsis_raw_target_dir {
         #[cfg(windows)]
         {
-            use std::os::windows::process::CommandExt;
             // NSIS requires `/D=C:\Path With Spaces` as an unquoted raw trailing argument.
-            cmd.raw_arg(format!("/D={}", dir.display()));
+            cmd = cmd.raw_arg(format!("/D={}", dir.display()));
         }
         #[cfg(not(windows))]
         {
-            cmd.arg(format!("/D={}", dir.display()));
+            cmd = cmd.arg(format!("/D={}", dir.display()));
         }
     }
     cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
         .output()
-        .map_err(Error::Io)
+        .map_err(|err| Error::Io(crate::exec_err_to_io(err)))
 }
 
 fn extract_portable_zip(

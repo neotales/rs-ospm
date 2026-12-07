@@ -4,12 +4,15 @@ use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Output, Stdio};
+use std::process::{ExitStatus, Stdio};
 
+use neotales_exec::{Command, Output};
 use neotales_ospm_core::{
-    Install, IsInstalled, List, Package, PackageName, QueryOptions, Remove, Search, Update,
-    UpdateSources,
+    ActionOptions, Install, IsInstalled, List, Package, PackageName, QueryOptions, Remove, Search,
+    Update, UpdateSources,
 };
+
+use crate::exec_err_to_io;
 
 /// Flatpak installation target scope.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -154,30 +157,40 @@ impl Flatpak {
         Command::new(&self.executable)
     }
 
-    fn run_app_op(&self, verb: &str, package: &PackageName) -> Result<(), FlatpakError> {
+    fn run_app_op(
+        &self,
+        verb: &str,
+        package: &PackageName,
+        options: &ActionOptions,
+    ) -> Result<(), FlatpakError> {
+        reject_action_extra(options)?;
         validate_app_id(package.as_str())?;
-        let mut cmd = self.command();
-        cmd.arg(verb).arg(self.scope.as_flag());
+        let mut cmd = self.command().arg(verb).arg(self.scope.as_flag());
         if self.noninteractive {
-            cmd.arg("--noninteractive");
+            cmd = cmd.arg("--noninteractive");
         }
-        cmd.arg("--").arg(package.as_str());
+        cmd = cmd
+            .args(&options.flags)
+            .arg("--")
+            .arg(package.as_str())
+            .stdin(Stdio::inherit())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::piped());
         check(
-            cmd.stdin(Stdio::inherit())
-                .stdout(Stdio::inherit())
-                .output()
-                .map_err(FlatpakError::Io)?,
+            cmd.exec()
+                .map_err(|err| FlatpakError::Io(exec_err_to_io(err)))?,
         )
     }
 
-    fn text_output(&self, args: &[&str]) -> Result<String, FlatpakError> {
+    fn text_output(&self, args: &[&str], flags: &[String]) -> Result<String, FlatpakError> {
         let output = self
             .command()
             .args(args)
+            .args(flags)
             .env("LC_ALL", "C")
             .stdin(Stdio::null())
             .output()
-            .map_err(FlatpakError::Io)?;
+            .map_err(|err| FlatpakError::Io(exec_err_to_io(err)))?;
         check_capture(output)
     }
 }
@@ -185,41 +198,57 @@ impl Flatpak {
 impl Install for Flatpak {
     type Error = FlatpakError;
 
-    fn install(&self, package: &PackageName) -> Result<(), Self::Error> {
-        self.run_app_op("install", package)
+    fn install_with_options(
+        &self,
+        package: &PackageName,
+        options: &ActionOptions,
+    ) -> Result<(), Self::Error> {
+        self.run_app_op("install", package, options)
     }
 }
 
 impl Remove for Flatpak {
     type Error = FlatpakError;
 
-    fn remove(&self, package: &PackageName) -> Result<(), Self::Error> {
-        self.run_app_op("uninstall", package)
+    fn remove_with_options(
+        &self,
+        package: &PackageName,
+        options: &ActionOptions,
+    ) -> Result<(), Self::Error> {
+        self.run_app_op("uninstall", package, options)
     }
 }
 
 impl Update for Flatpak {
     type Error = FlatpakError;
 
-    fn update(&self, package: &PackageName) -> Result<(), Self::Error> {
-        self.run_app_op("update", package)
+    fn update_with_options(
+        &self,
+        package: &PackageName,
+        options: &ActionOptions,
+    ) -> Result<(), Self::Error> {
+        self.run_app_op("update", package, options)
     }
 }
 
 impl UpdateSources for Flatpak {
     type Error = FlatpakError;
 
-    fn update_sources(&self) -> Result<(), Self::Error> {
-        let mut cmd = self.command();
-        cmd.args(["update", self.scope.as_flag(), "--appstream"]);
+    fn update_sources_with_options(&self, options: &ActionOptions) -> Result<(), Self::Error> {
+        reject_action_extra(options)?;
+        let mut cmd = self
+            .command()
+            .args(["update", self.scope.as_flag(), "--appstream"]);
         if self.noninteractive {
-            cmd.arg("--noninteractive");
+            cmd = cmd.arg("--noninteractive");
         }
         check(
-            cmd.stdin(Stdio::inherit())
+            cmd.args(&options.flags)
+                .stdin(Stdio::inherit())
                 .stdout(Stdio::inherit())
-                .output()
-                .map_err(FlatpakError::Io)?,
+                .stderr(Stdio::piped())
+                .exec()
+                .map_err(|err| FlatpakError::Io(exec_err_to_io(err)))?,
         )
     }
 }
@@ -230,12 +259,15 @@ impl List for Flatpak {
     fn list(&self, query: &str, options: &QueryOptions) -> Result<Vec<Package>, Self::Error> {
         reject_extra(options)?;
         validate_query(query, true)?;
-        let stdout = self.text_output(&[
-            "list",
-            self.scope.as_flag(),
-            "--app",
-            "--columns=application,version",
-        ])?;
+        let stdout = self.text_output(
+            &[
+                "list",
+                self.scope.as_flag(),
+                "--app",
+                "--columns=application,version",
+            ],
+            &options.flags,
+        )?;
         Ok(parse_tab_delimited(
             &stdout,
             query,
@@ -260,7 +292,16 @@ impl Search for Flatpak {
     fn search(&self, query: &str, options: &QueryOptions) -> Result<Vec<Package>, Self::Error> {
         reject_extra(options)?;
         validate_query(query, false)?;
-        let stdout = self.text_output(&["search", "--columns=application,version", "--", query])?;
+        let output = self
+            .command()
+            .args(["search", "--columns=application,version"])
+            .args(&options.flags)
+            .args(["--", query])
+            .env("LC_ALL", "C")
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|err| FlatpakError::Io(exec_err_to_io(err)))?;
+        let stdout = check_capture(output)?;
         Ok(parse_tab_delimited(
             &stdout,
             query,
@@ -270,6 +311,13 @@ impl Search for Flatpak {
 }
 
 fn reject_extra(options: &QueryOptions) -> Result<(), FlatpakError> {
+    if let Some(key) = options.extra.keys().next() {
+        return Err(FlatpakError::UnsupportedOption(key.clone()));
+    }
+    Ok(())
+}
+
+fn reject_action_extra(options: &ActionOptions) -> Result<(), FlatpakError> {
     if let Some(key) = options.extra.keys().next() {
         return Err(FlatpakError::UnsupportedOption(key.clone()));
     }

@@ -6,9 +6,12 @@ use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Output, Stdio};
+use std::process::{ExitStatus, Stdio};
 
+use neotales_exec::{Command, Output};
 use neotales_ospm_core::Package;
+
+use crate::exec_err_to_io;
 
 const DEFAULT_PORTS_DIR: &str = "/usr/ports";
 
@@ -183,17 +186,18 @@ impl FreeBsdPorts {
     /// Builds, installs, and cleans `origin` (`make -C <ports_dir>/<cat>/<port> [BATCH=yes] install clean`).
     pub fn install(&self, origin: &PortOrigin) -> Result<(), PortsError> {
         let port_path = self.ports_dir.join(origin.category()).join(origin.port());
-        let mut cmd = self.command();
-        cmd.arg("-C").arg(port_path);
+        let mut cmd = self.command().arg("-C").arg(port_path);
         if self.batch {
-            cmd.arg("BATCH=yes");
+            cmd = cmd.arg("BATCH=yes");
         }
-        cmd.args(["install", "clean"]);
+        cmd = cmd
+            .args(["install", "clean"])
+            .stdin(Stdio::inherit())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::piped());
         check(
-            cmd.stdin(Stdio::inherit())
-                .stdout(Stdio::inherit())
-                .output()
-                .map_err(PortsError::Io)?,
+            cmd.exec()
+                .map_err(|err| PortsError::Io(exec_err_to_io(err)))?,
         )
     }
 
@@ -207,8 +211,9 @@ impl FreeBsdPorts {
             .arg("deinstall")
             .stdin(Stdio::inherit())
             .stdout(Stdio::inherit())
-            .output()
-            .map_err(PortsError::Io)?;
+            .stderr(Stdio::piped())
+            .exec()
+            .map_err(|err| PortsError::Io(exec_err_to_io(err)))?;
         check(output)
     }
 
@@ -219,7 +224,7 @@ impl FreeBsdPorts {
             .env("LC_ALL", "C")
             .stdin(Stdio::null())
             .output()
-            .map_err(PortsError::Io)?;
+            .map_err(|err| PortsError::Io(exec_err_to_io(err)))?;
         let stdout = check_capture(output)?;
         Ok(parse_pkg_info_ao(&stdout))
     }
@@ -245,7 +250,7 @@ impl FreeBsdPorts {
             .env("LC_ALL", "C")
             .stdin(Stdio::null())
             .output()
-            .map_err(PortsError::Io)?;
+            .map_err(|err| PortsError::Io(exec_err_to_io(err)))?;
         let stdout = check_capture(output)?;
         Ok(parse_quicksearch(&stdout))
     }

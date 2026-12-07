@@ -1,8 +1,10 @@
 //! Constructor checks that run without a Deno installation.
 
+#![cfg(feature = "deno")]
+
 use std::path::Path;
 
-use neotales_ospm_deno_cli::{
+use neotales_ospm_lang_tools::deno::{
     ExecutableName, InvalidExecutableName, InvalidPackage, InvalidPackageName, InvalidScript,
     PackageName, Registry, RegistryPackage, ScriptSource,
 };

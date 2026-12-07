@@ -3,11 +3,14 @@ use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Output, Stdio};
+use std::process::{ExitStatus, Stdio};
 
+use neotales_exec::{Command, Output};
 use neotales_ospm_core::{
-    Install, IsInstalled, List, Package, PackageName, QueryOptions, Remove, Search,
+    ActionOptions, Install, IsInstalled, List, Package, PackageName, QueryOptions, Remove, Search,
 };
+
+use crate::exec_err_to_io;
 
 /// Failure while invoking `luarocks`.
 #[derive(Debug)]
@@ -112,37 +115,37 @@ impl LuaRocks {
         package: &PackageName,
         version: &str,
     ) -> Result<(), LuaRocksError> {
-        validate_version(version)?;
-        let mut cmd = self.command();
-        cmd.arg("install");
-        if self.local {
-            cmd.arg("--local");
-        }
-        cmd.args([package.as_str(), version]);
-        check(
-            cmd.stdin(Stdio::inherit())
-                .stdout(Stdio::inherit())
-                .output()
-                .map_err(LuaRocksError::Io)?,
-        )
+        let options = ActionOptions::new().with_version(version);
+        self.install_with_options(package, &options)
     }
 }
 
 impl Install for LuaRocks {
     type Error = LuaRocksError;
 
-    fn install(&self, package: &PackageName) -> Result<(), Self::Error> {
-        let mut cmd = self.command();
-        cmd.arg("install");
-        if self.local {
-            cmd.arg("--local");
+    fn install_with_options(
+        &self,
+        package: &PackageName,
+        options: &ActionOptions,
+    ) -> Result<(), Self::Error> {
+        if let Some(key) = options.extra.keys().next() {
+            return Err(LuaRocksError::UnsupportedOption(key.clone()));
         }
-        cmd.arg(package.as_str());
+        let mut cmd = self.command().arg("install");
+        if self.local {
+            cmd = cmd.arg("--local");
+        }
+        cmd = cmd.args(&options.flags).arg(package.as_str());
+        if let Some(version) = &options.version {
+            validate_version(version)?;
+            cmd = cmd.arg(version);
+        }
         check(
             cmd.stdin(Stdio::inherit())
                 .stdout(Stdio::inherit())
-                .output()
-                .map_err(LuaRocksError::Io)?,
+                .stderr(Stdio::piped())
+                .exec()
+                .map_err(|err| LuaRocksError::Io(exec_err_to_io(err)))?,
         )
     }
 }
@@ -150,18 +153,27 @@ impl Install for LuaRocks {
 impl Remove for LuaRocks {
     type Error = LuaRocksError;
 
-    fn remove(&self, package: &PackageName) -> Result<(), Self::Error> {
-        let mut cmd = self.command();
-        cmd.arg("remove");
-        if self.local {
-            cmd.arg("--local");
+    fn remove_with_options(
+        &self,
+        package: &PackageName,
+        options: &ActionOptions,
+    ) -> Result<(), Self::Error> {
+        if let Some(key) = options.extra.keys().next() {
+            return Err(LuaRocksError::UnsupportedOption(key.clone()));
         }
-        cmd.arg(package.as_str());
+        let mut cmd = self.command().arg("remove");
+        if self.local {
+            cmd = cmd.arg("--local");
+        }
+        cmd = cmd
+            .args(&options.flags)
+            .arg(package.as_str())
+            .stdin(Stdio::inherit())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::piped());
         check(
-            cmd.stdin(Stdio::inherit())
-                .stdout(Stdio::inherit())
-                .output()
-                .map_err(LuaRocksError::Io)?,
+            cmd.exec()
+                .map_err(|err| LuaRocksError::Io(exec_err_to_io(err)))?,
         )
     }
 }
@@ -174,17 +186,17 @@ impl List for LuaRocks {
             return Err(LuaRocksError::UnsupportedOption(key.clone()));
         }
         validate_query(query, true)?;
-        let mut cmd = self.command();
-        cmd.arg("list");
+        let mut cmd = self.command().arg("list");
         if self.local {
-            cmd.arg("--local");
+            cmd = cmd.arg("--local");
         }
-        cmd.arg("--porcelain");
         let output = cmd
+            .arg("--porcelain")
+            .args(&options.flags)
             .env("LC_ALL", "C")
             .stdin(Stdio::null())
             .output()
-            .map_err(LuaRocksError::Io)?;
+            .map_err(|err| LuaRocksError::Io(exec_err_to_io(err)))?;
         let stdout = check_capture(output)?;
         Ok(parse_porcelain(&stdout, query, options.version.as_deref()))
     }
@@ -211,11 +223,13 @@ impl Search for LuaRocks {
         validate_query(query, false)?;
         let output = self
             .command()
-            .args(["search", "--porcelain", query])
+            .args(["search", "--porcelain"])
+            .args(&options.flags)
+            .arg(query)
             .env("LC_ALL", "C")
             .stdin(Stdio::null())
             .output()
-            .map_err(LuaRocksError::Io)?;
+            .map_err(|err| LuaRocksError::Io(exec_err_to_io(err)))?;
         let stdout = check_capture(output)?;
         Ok(parse_porcelain(&stdout, "", options.version.as_deref()))
     }

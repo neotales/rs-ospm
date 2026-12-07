@@ -1,7 +1,7 @@
 //! Tests for the portable API and the APT process boundary.
 #![cfg(feature = "apt-cli")]
 #[cfg(unix)]
-use neotales_ospm_core::{Install, InstallFile, Pin, Remove, Update, UpdateSources};
+use neotales_ospm_core::{ActionOptions, Install, InstallFile, Pin, Remove, Update, UpdateSources};
 use neotales_ospm_core::{List, PackageName, QueryOptions, Search};
 use neotales_ospm_linux::apt_cli::Apt;
 #[cfg(unix)]
@@ -224,4 +224,52 @@ fn real_apt_read_operations_when_configured() {
             .iter()
             .any(|p| p.version == version)
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn action_options_pass_flags_before_double_dash_and_fire_logger() {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let dir = std::env::temp_dir().join(format!(
+        "ospm-apt-flags-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir(&dir).unwrap();
+    let script = dir.join("apt-get");
+    fs::write(&script, "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$0.args\"\n").unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let apt = Apt::with_executable(&script);
+    let package = PackageName::new("curl").unwrap();
+    let seen = Arc::new(AtomicUsize::new(0));
+    let seen_ref = Arc::clone(&seen);
+    let expected = script.clone();
+    let handle = neotales_exec::add_logger(move |view: &neotales_exec::CommandView| {
+        if view.program == expected.as_os_str() {
+            seen_ref.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+
+    let options = ActionOptions::new().with_flags(["-y", "--no-install-recommends"]);
+    retry_etxtbsy(|| apt.install_with_options(&package, &options));
+    handle.detach();
+
+    assert_eq!(
+        fs::read_to_string(dir.join("apt-get.args")).unwrap(),
+        "install\n-y\n--no-install-recommends\n--\ncurl\n"
+    );
+    assert!(seen.load(Ordering::SeqCst) >= 1);
+
+    let _ = fs::remove_dir_all(&dir);
 }

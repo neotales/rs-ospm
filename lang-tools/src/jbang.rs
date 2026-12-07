@@ -1,11 +1,15 @@
 //! Explicit process-based JVM CLI application backend via `jbang app`.
 use std::collections::BTreeMap;
 use std::error::Error;
+use std::ffi::OsStr;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Output, Stdio};
+use std::process::{ExitStatus, Stdio};
 
+use neotales_exec::{Command, Output};
 use neotales_ospm_core::{Package, PackageName};
+
+use crate::exec_err_to_io;
 
 /// Validated JBang catalog alias, script reference, or Maven GAV coordinate.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -134,32 +138,60 @@ impl Jbang {
         app_ref: &JbangAppRef,
         command_name: Option<&PackageName>,
     ) -> Result<(), JbangError> {
-        let mut cmd = self.command();
-        cmd.args(["app", "install"]);
+        self.install_with_flags(app_ref, command_name, std::iter::empty::<&OsStr>())
+    }
+
+    /// Installs a JBang app with extra CLI flags.
+    pub fn install_with_flags<I, S>(
+        &self,
+        app_ref: &JbangAppRef,
+        command_name: Option<&PackageName>,
+        flags: I,
+    ) -> Result<(), JbangError>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        let mut cmd = self.command().args(["app", "install"]);
         if self.force {
-            cmd.arg("--force");
+            cmd = cmd.arg("--force");
         }
         if let Some(name) = command_name {
-            cmd.args(["--name", name.as_str()]);
+            cmd = cmd.args(["--name", name.as_str()]);
         }
-        cmd.arg(app_ref.as_str());
+        cmd = cmd
+            .args(flags)
+            .arg(app_ref.as_str())
+            .stdin(Stdio::inherit())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::piped());
         check(
-            cmd.stdin(Stdio::inherit())
-                .stdout(Stdio::inherit())
-                .output()
-                .map_err(JbangError::Io)?,
+            cmd.exec()
+                .map_err(|err| JbangError::Io(exec_err_to_io(err)))?,
         )
     }
 
     /// Uninstalls a named JBang app (`jbang app uninstall <name>`).
     pub fn uninstall(&self, name: &PackageName) -> Result<(), JbangError> {
+        self.uninstall_with_flags(name, std::iter::empty::<&OsStr>())
+    }
+
+    /// Uninstalls a named JBang app with extra CLI flags.
+    pub fn uninstall_with_flags<I, S>(&self, name: &PackageName, flags: I) -> Result<(), JbangError>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
         let output = self
             .command()
-            .args(["app", "uninstall", name.as_str()])
+            .args(["app", "uninstall"])
+            .args(flags)
+            .arg(name.as_str())
             .stdin(Stdio::inherit())
             .stdout(Stdio::inherit())
-            .output()
-            .map_err(JbangError::Io)?;
+            .stderr(Stdio::piped())
+            .exec()
+            .map_err(|err| JbangError::Io(exec_err_to_io(err)))?;
         check(output)
     }
 
@@ -171,7 +203,7 @@ impl Jbang {
             .env("LC_ALL", "C")
             .stdin(Stdio::null())
             .output()
-            .map_err(JbangError::Io)?;
+            .map_err(|err| JbangError::Io(exec_err_to_io(err)))?;
         let stdout = check_capture(output)?;
         Ok(parse_app_list(&stdout))
     }

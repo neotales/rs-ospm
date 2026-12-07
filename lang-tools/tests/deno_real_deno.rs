@@ -21,7 +21,7 @@
 //! NEOTALES_OSPM_TEST_DENO=/path/to/deno NEOTALES_OSPM_TEST_DENO_NETWORK=1 \
 //!   cargo test --test real_deno -- --ignored --test-threads=1
 //! ```
-#![cfg(unix)]
+#![cfg(all(unix, feature = "deno"))]
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -29,8 +29,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use neotales_ospm_deno_cli::{
-    Deno, DependencySection, ExecutableName, GlobalTool, PackageName, RegistryPackage, ScriptSource,
+use neotales_ospm_lang_tools::deno::{
+    Deno, DenoError, DependencySection, ExecutableName, GlobalTool, PackageName, RegistryPackage,
+    ScriptSource,
 };
 
 struct Scratch(PathBuf);
@@ -196,7 +197,7 @@ fn installs_runs_and_removes_a_local_script() {
     assert!(!installed.launcher.exists());
 
     match deno.uninstall_global(&installed.name).unwrap_err() {
-        neotales_ospm_deno_cli::DenoError::Exit { status, stderr, .. } => {
+        DenoError::Exit { status, stderr, .. } => {
             assert_eq!(status.code(), Some(1));
             assert!(
                 String::from_utf8_lossy(&stderr).contains("No installation found"),
@@ -224,7 +225,7 @@ fn a_second_install_is_refused_and_force_replaces_it() {
     let installed = deno.install_global(&first_tool).unwrap();
 
     match deno.install_global(&first_tool).unwrap_err() {
-        neotales_ospm_deno_cli::DenoError::AlreadyInstalled {
+        DenoError::AlreadyInstalled {
             name: reported,
             launcher,
         } => {

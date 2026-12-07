@@ -6,12 +6,15 @@ use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Output, Stdio};
+use std::process::{ExitStatus, Stdio};
 
+use neotales_exec::{Command, Output};
 use neotales_ospm_core::{
-    Install, InstallFile, IsInstalled, List, Package, PackageName, QueryOptions, Remove, Search,
-    Update, UpdateSources,
+    ActionOptions, Install, InstallFile, IsInstalled, List, Package, PackageName, QueryOptions,
+    Remove, Search, Update, UpdateSources,
 };
+
+use crate::exec_err_to_io;
 
 /// Failure while invoking YUM.
 #[derive(Debug)]
@@ -98,29 +101,42 @@ impl Yum {
         Command::new(&self.executable)
     }
 
-    fn run_mutating(&self, args: &[&str]) -> Result<(), YumError> {
-        let mut cmd = self.command();
-        cmd.arg(args[0]);
+    fn run_mutating(
+        &self,
+        verb: &str,
+        options: &ActionOptions,
+        args: &[&str],
+    ) -> Result<(), YumError> {
+        reject_action_extra(options)?;
+        let mut cmd = self.command().arg(verb);
         if self.assume_yes {
-            cmd.arg("-y");
+            cmd = cmd.arg("-y");
         }
-        cmd.args(&args[1..]);
+        cmd = cmd.args(&options.flags).args(args);
         check(
             cmd.stdin(Stdio::inherit())
                 .stdout(Stdio::inherit())
-                .output()
-                .map_err(YumError::Io)?,
+                .stderr(Stdio::piped())
+                .exec()
+                .map_err(|err| YumError::Io(exec_err_to_io(err)))?,
         )
     }
 
-    fn text_output(&self, args: &[&str]) -> Result<String, YumError> {
-        let output = self
-            .command()
-            .args(args)
+    fn text_output(
+        &self,
+        args: &[&str],
+        flags: &[String],
+        tail: Option<&str>,
+    ) -> Result<String, YumError> {
+        let mut cmd = self.command().args(args).args(flags);
+        if let Some(arg) = tail {
+            cmd = cmd.arg(arg);
+        }
+        let output = cmd
             .env("LC_ALL", "C")
             .stdin(Stdio::null())
             .output()
-            .map_err(YumError::Io)?;
+            .map_err(|err| YumError::Io(exec_err_to_io(err)))?;
         check_capture(output)
     }
 }
@@ -128,38 +144,53 @@ impl Yum {
 impl Install for Yum {
     type Error = YumError;
 
-    fn install(&self, package: &PackageName) -> Result<(), Self::Error> {
-        self.run_mutating(&["install", package.as_str()])
+    fn install_with_options(
+        &self,
+        package: &PackageName,
+        options: &ActionOptions,
+    ) -> Result<(), Self::Error> {
+        self.run_mutating("install", options, &[package.as_str()])
     }
 }
 
 impl Remove for Yum {
     type Error = YumError;
 
-    fn remove(&self, package: &PackageName) -> Result<(), Self::Error> {
-        self.run_mutating(&["remove", package.as_str()])
+    fn remove_with_options(
+        &self,
+        package: &PackageName,
+        options: &ActionOptions,
+    ) -> Result<(), Self::Error> {
+        self.run_mutating("remove", options, &[package.as_str()])
     }
 }
 
 impl Update for Yum {
     type Error = YumError;
 
-    fn update(&self, package: &PackageName) -> Result<(), Self::Error> {
-        self.run_mutating(&["update", package.as_str()])
+    fn update_with_options(
+        &self,
+        package: &PackageName,
+        options: &ActionOptions,
+    ) -> Result<(), Self::Error> {
+        self.run_mutating("update", options, &[package.as_str()])
     }
 }
 
 impl UpdateSources for Yum {
     type Error = YumError;
 
-    fn update_sources(&self) -> Result<(), Self::Error> {
+    fn update_sources_with_options(&self, options: &ActionOptions) -> Result<(), Self::Error> {
+        reject_action_extra(options)?;
         let output = self
             .command()
             .arg("makecache")
+            .args(&options.flags)
             .stdin(Stdio::inherit())
             .stdout(Stdio::inherit())
-            .output()
-            .map_err(YumError::Io)?;
+            .stderr(Stdio::piped())
+            .exec()
+            .map_err(|err| YumError::Io(exec_err_to_io(err)))?;
         check(output)
     }
 }
@@ -167,19 +198,24 @@ impl UpdateSources for Yum {
 impl InstallFile for Yum {
     type Error = YumError;
 
-    fn install_file(&self, path: &Path) -> Result<(), Self::Error> {
+    fn install_file_with_options(
+        &self,
+        path: &Path,
+        options: &ActionOptions,
+    ) -> Result<(), Self::Error> {
+        reject_action_extra(options)?;
         let abs = std::fs::canonicalize(path).map_err(YumError::Io)?;
-        let mut cmd = self.command();
-        cmd.arg("install");
+        let mut cmd = self.command().arg("install");
         if self.assume_yes {
-            cmd.arg("-y");
+            cmd = cmd.arg("-y");
         }
-        cmd.arg(abs);
+        cmd = cmd.args(&options.flags).arg(abs);
         check(
             cmd.stdin(Stdio::inherit())
                 .stdout(Stdio::inherit())
-                .output()
-                .map_err(YumError::Io)?,
+                .stderr(Stdio::piped())
+                .exec()
+                .map_err(|err| YumError::Io(exec_err_to_io(err)))?,
         )
     }
 }
@@ -190,11 +226,8 @@ impl List for Yum {
     fn list(&self, query: &str, options: &QueryOptions) -> Result<Vec<Package>, Self::Error> {
         reject_extra(options)?;
         validate_query(query, true)?;
-        let mut args = vec!["list", "installed"];
-        if !query.is_empty() {
-            args.push(query);
-        }
-        let stdout = match self.text_output(&args) {
+        let tail = (!query.is_empty()).then_some(query);
+        let stdout = match self.text_output(&["list", "installed"], &options.flags, tail) {
             Ok(out) => out,
             Err(YumError::CommandFailed { stderr, .. })
                 if String::from_utf8_lossy(&stderr)
@@ -232,7 +265,7 @@ impl Search for Yum {
     fn search(&self, query: &str, options: &QueryOptions) -> Result<Vec<Package>, Self::Error> {
         reject_extra(options)?;
         validate_query(query, false)?;
-        let stdout = self.text_output(&["search", query])?;
+        let stdout = self.text_output(&["search"], &options.flags, Some(query))?;
         Ok(parse_whitespace_table(
             &stdout,
             query,
@@ -244,6 +277,13 @@ impl Search for Yum {
 }
 
 fn reject_extra(options: &QueryOptions) -> Result<(), YumError> {
+    if let Some(key) = options.extra.keys().next() {
+        return Err(YumError::UnsupportedOption(key.clone()));
+    }
+    Ok(())
+}
+
+fn reject_action_extra(options: &ActionOptions) -> Result<(), YumError> {
     if let Some(key) = options.extra.keys().next() {
         return Err(YumError::UnsupportedOption(key.clone()));
     }

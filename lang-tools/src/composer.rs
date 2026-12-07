@@ -1,12 +1,16 @@
 //! Explicit process-based PHP global tool backend via `composer global`.
 use std::collections::BTreeMap;
 use std::error::Error;
+use std::ffi::OsStr;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Output, Stdio};
+use std::process::{ExitStatus, Stdio};
 
+use neotales_exec::{Command, Output};
 use neotales_ospm_core::Package;
 use serde::Deserialize;
+
+use crate::exec_err_to_io;
 
 /// Validated Composer package identifier (`vendor/package[:constraint]`).
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -179,18 +183,57 @@ impl Composer {
 
     /// Installs a global PHP tool (`composer global require --no-interaction <spec>`).
     pub fn install(&self, package: &ComposerPackage) -> Result<(), ComposerError> {
+        self.install_with_flags(package, std::iter::empty::<&OsStr>())
+    }
+
+    /// Installs a global PHP tool with extra CLI flags.
+    pub fn install_with_flags<I, S>(
+        &self,
+        package: &ComposerPackage,
+        flags: I,
+    ) -> Result<(), ComposerError>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
         let spec = package.spec();
-        self.run_global(&["require", "--no-interaction", &spec])
+        self.run_global(&["require", "--no-interaction"], flags, &spec)
     }
 
     /// Removes a global PHP tool (`composer global remove --no-interaction <vendor/name>`).
     pub fn remove(&self, package: &ComposerPackage) -> Result<(), ComposerError> {
-        self.run_global(&["remove", "--no-interaction", package.name()])
+        self.remove_with_flags(package, std::iter::empty::<&OsStr>())
+    }
+
+    /// Removes a global PHP tool with extra CLI flags.
+    pub fn remove_with_flags<I, S>(
+        &self,
+        package: &ComposerPackage,
+        flags: I,
+    ) -> Result<(), ComposerError>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        self.run_global(&["remove", "--no-interaction"], flags, package.name())
     }
 
     /// Updates a global PHP tool (`composer global update --no-interaction <vendor/name>`).
     pub fn update(&self, package: &ComposerPackage) -> Result<(), ComposerError> {
-        self.run_global(&["update", "--no-interaction", package.name()])
+        self.update_with_flags(package, std::iter::empty::<&OsStr>())
+    }
+
+    /// Updates a global PHP tool with extra CLI flags.
+    pub fn update_with_flags<I, S>(
+        &self,
+        package: &ComposerPackage,
+        flags: I,
+    ) -> Result<(), ComposerError>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        self.run_global(&["update", "--no-interaction"], flags, package.name())
     }
 
     /// Lists globally installed packages (`composer global show --format=json --no-interaction`).
@@ -201,7 +244,7 @@ impl Composer {
             .env("COMPOSER_NO_INTERACTION", "1")
             .stdin(Stdio::null())
             .output()
-            .map_err(ComposerError::Io)?;
+            .map_err(|err| ComposerError::Io(exec_err_to_io(err)))?;
         let stdout = check_capture(output)?;
         if stdout.trim().is_empty() {
             return Ok(Vec::new());
@@ -244,7 +287,7 @@ impl Composer {
             .env("COMPOSER_NO_INTERACTION", "1")
             .stdin(Stdio::null())
             .output()
-            .map_err(ComposerError::Io)?;
+            .map_err(|err| ComposerError::Io(exec_err_to_io(err)))?;
         let stdout = check_capture(output)?;
         let mut pkgs = Vec::new();
         for line in stdout.lines() {
@@ -274,16 +317,23 @@ impl Composer {
         Ok(pkgs)
     }
 
-    fn run_global(&self, args: &[&str]) -> Result<(), ComposerError> {
+    fn run_global<I, S>(&self, prefix: &[&str], flags: I, target: &str) -> Result<(), ComposerError>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
         let output = self
             .command()
             .arg("global")
-            .args(args)
+            .args(prefix)
+            .args(flags)
+            .arg(target)
             .env("COMPOSER_NO_INTERACTION", "1")
             .stdin(Stdio::inherit())
             .stdout(Stdio::inherit())
-            .output()
-            .map_err(ComposerError::Io)?;
+            .stderr(Stdio::piped())
+            .exec()
+            .map_err(|err| ComposerError::Io(exec_err_to_io(err)))?;
         if output.status.success() {
             Ok(())
         } else {

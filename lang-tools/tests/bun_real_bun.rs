@@ -137,9 +137,12 @@ fn isolated_bun(scratch: &Scratch) -> Bun {
 }
 
 fn bun_output(bun: &Bun, args: &[&str]) -> String {
-    let mut command = bun.command();
-    command.args(args);
-    let output = command.stdin(Stdio::null()).output().unwrap();
+    let output = bun
+        .command()
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
     assert!(
         output.status.success(),
         "bun {args:?} failed: {}",
@@ -290,11 +293,13 @@ fn remove_global_removes_a_local_global_package() {
     let bun = isolated_bun(&scratch);
     assert_isolated(&bun, &scratch);
 
-    let mut command = bun.command();
-    command
+    let output = bun
+        .command()
         .args(["add", "--global"])
-        .arg(scratch.path().join("dep"));
-    let output = command.stdin(Stdio::null()).output().unwrap();
+        .arg(scratch.path().join("dep"))
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
     assert!(
         output.status.success(),
         "bun add --global failed: {}",

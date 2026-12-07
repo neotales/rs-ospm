@@ -6,11 +6,15 @@ use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Output, Stdio};
+use std::process::{ExitStatus, Stdio};
 
+use neotales_exec::{Command, Output};
 use neotales_ospm_core::{
-    Install, IsInstalled, List, Package, PackageName, QueryOptions, Remove, Search, Update,
+    ActionOptions, Install, IsInstalled, List, Package, PackageName, QueryOptions, Remove, Search,
+    Update,
 };
+
+use crate::exec_err_to_io;
 
 /// Scope where `dotnet tool` installs, updates, lists, and uninstalls tools.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -25,17 +29,11 @@ pub enum DotnetToolScope {
 }
 
 impl DotnetToolScope {
-    fn push_args(&self, cmd: &mut Command) {
+    fn with_args(&self, cmd: Command) -> Command {
         match self {
-            Self::Global => {
-                cmd.arg("--global");
-            }
-            Self::ToolPath(dir) => {
-                cmd.arg("--tool-path").arg(dir);
-            }
-            Self::Local => {
-                cmd.arg("--local");
-            }
+            Self::Global => cmd.arg("--global"),
+            Self::ToolPath(dir) => cmd.arg("--tool-path").arg(dir),
+            Self::Local => cmd.arg("--local"),
         }
     }
 }
@@ -156,29 +154,37 @@ impl DotnetTool {
 
     /// Installs `package` pinned to an exact NuGet `version`.
     pub fn install_version(&self, package: &PackageName, version: &str) -> Result<(), DotnetError> {
-        validate_version(version)?;
-        let mut cmd = self.command();
-        cmd.args(["tool", "install"]);
-        self.scope.push_args(&mut cmd);
-        cmd.args(["--version", version, package.as_str()]);
-        check(
-            cmd.stdin(Stdio::inherit())
-                .stdout(Stdio::inherit())
-                .output()
-                .map_err(DotnetError::Io)?,
-        )
+        let options = ActionOptions::new().with_version(version);
+        self.install_with_options(package, &options)
     }
 
-    fn run_scoped(&self, subcommand: &str, package: &PackageName) -> Result<(), DotnetError> {
-        let mut cmd = self.command();
-        cmd.args(["tool", subcommand]);
-        self.scope.push_args(&mut cmd);
-        cmd.arg(package.as_str());
+    fn run_scoped(
+        &self,
+        subcommand: &str,
+        package: &PackageName,
+        options: &ActionOptions,
+    ) -> Result<(), DotnetError> {
+        if let Some(key) = options.extra.keys().next() {
+            return Err(DotnetError::UnsupportedOption(key.clone()));
+        }
+        let mut cmd = self
+            .scope
+            .with_args(self.command().args(["tool", subcommand]));
+        if subcommand == "install"
+            && let Some(version) = &options.version
+        {
+            validate_version(version)?;
+            cmd = cmd.args(["--version", version]);
+        }
+        cmd = cmd
+            .args(&options.flags)
+            .arg(package.as_str())
+            .stdin(Stdio::inherit())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::piped());
         check(
-            cmd.stdin(Stdio::inherit())
-                .stdout(Stdio::inherit())
-                .output()
-                .map_err(DotnetError::Io)?,
+            cmd.exec()
+                .map_err(|err| DotnetError::Io(exec_err_to_io(err)))?,
         )
     }
 }
@@ -186,24 +192,36 @@ impl DotnetTool {
 impl Install for DotnetTool {
     type Error = DotnetError;
 
-    fn install(&self, package: &PackageName) -> Result<(), Self::Error> {
-        self.run_scoped("install", package)
+    fn install_with_options(
+        &self,
+        package: &PackageName,
+        options: &ActionOptions,
+    ) -> Result<(), Self::Error> {
+        self.run_scoped("install", package, options)
     }
 }
 
 impl Remove for DotnetTool {
     type Error = DotnetError;
 
-    fn remove(&self, package: &PackageName) -> Result<(), Self::Error> {
-        self.run_scoped("uninstall", package)
+    fn remove_with_options(
+        &self,
+        package: &PackageName,
+        options: &ActionOptions,
+    ) -> Result<(), Self::Error> {
+        self.run_scoped("uninstall", package, options)
     }
 }
 
 impl Update for DotnetTool {
     type Error = DotnetError;
 
-    fn update(&self, package: &PackageName) -> Result<(), Self::Error> {
-        self.run_scoped("update", package)
+    fn update_with_options(
+        &self,
+        package: &PackageName,
+        options: &ActionOptions,
+    ) -> Result<(), Self::Error> {
+        self.run_scoped("update", package, options)
     }
 }
 
@@ -215,13 +233,16 @@ impl List for DotnetTool {
             return Err(DotnetError::UnsupportedOption(key.clone()));
         }
         validate_query(query, true)?;
-        let mut cmd = self.command();
-        cmd.args(["tool", "list"]);
-        self.scope.push_args(&mut cmd);
-        cmd.env("DOTNET_NOLOGO", "1")
+        let cmd = self
+            .scope
+            .with_args(self.command().args(["tool", "list"]))
+            .args(&options.flags)
+            .env("DOTNET_NOLOGO", "1")
             .env("LC_ALL", "C")
             .stdin(Stdio::null());
-        let output = cmd.output().map_err(DotnetError::Io)?;
+        let output = cmd
+            .output()
+            .map_err(|err| DotnetError::Io(exec_err_to_io(err)))?;
         let stdout = check_capture(output)?;
         Ok(parse_dotnet_table(
             &stdout,
@@ -251,15 +272,17 @@ impl Search for DotnetTool {
     fn search(&self, query: &str, options: &QueryOptions) -> Result<Vec<Package>, Self::Error> {
         let take = search_take(options)?;
         validate_query(query, false)?;
-        let mut cmd = self.command();
-        cmd.args(["tool", "search", query]);
+        let mut cmd = self.command().args(["tool", "search", query]);
         if let Some(limit) = take {
-            cmd.args(["--take", &limit.to_string()]);
+            cmd = cmd.args(["--take", &limit.to_string()]);
         }
-        cmd.env("DOTNET_NOLOGO", "1")
+        let output = cmd
+            .args(&options.flags)
+            .env("DOTNET_NOLOGO", "1")
             .env("LC_ALL", "C")
-            .stdin(Stdio::null());
-        let output = cmd.output().map_err(DotnetError::Io)?;
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|err| DotnetError::Io(exec_err_to_io(err)))?;
         let stdout = check_capture(output)?;
         Ok(parse_dotnet_table(
             &stdout,

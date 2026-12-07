@@ -156,9 +156,12 @@ fn isolated_pnpm(scratch: &Scratch) -> Pnpm {
 }
 
 fn config_get(pnpm: &Pnpm, key: &str) -> String {
-    let mut command = pnpm.project_command();
-    command.args(["config", "get", key]);
-    let output = command.stdin(Stdio::null()).output().unwrap();
+    let output = pnpm
+        .project_command()
+        .args(["config", "get", key])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
     assert!(
         output.status.success(),
         "pnpm config get {key} failed: {}",
@@ -168,9 +171,12 @@ fn config_get(pnpm: &Pnpm, key: &str) -> String {
 }
 
 fn store_path(pnpm: &Pnpm) -> String {
-    let mut command = pnpm.project_command();
-    command.args(["store", "path"]);
-    let output = command.stdin(Stdio::null()).output().unwrap();
+    let output = pnpm
+        .project_command()
+        .args(["store", "path"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
     assert!(
         output.status.success(),
         "pnpm store path failed: {}",
@@ -257,17 +263,16 @@ fn manifest(path: &Path) -> Value {
 }
 
 fn run_add(pnpm: &Pnpm, store: &Path, save_prod: bool, spec: &str) -> Value {
-    let mut command = pnpm.project_command();
-    command
+    let mut command = pnpm
+        .project_command()
         .arg("add")
         .arg("--offline")
         .arg("--store-dir")
         .arg(store);
     if save_prod {
-        command.arg("--save-prod");
+        command = command.arg("--save-prod");
     }
-    command.arg(spec);
-    let output = command.stdin(Stdio::null()).output().unwrap();
+    let output = command.arg(spec).stdin(Stdio::null()).output().unwrap();
     assert!(
         output.status.success(),
         "pnpm add failed: {}",
