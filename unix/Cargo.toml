@@ -1,7 +1,7 @@
 [package]
 name = "neotales-ospm-unix"
 description = "Feature-gated MIT macOS and BSD package management CLI backends (brew, macports, freebsd-ports, pkgin)"
-version = "0.0.0-alpha.1"
+version = "0.0.0-alpha.2"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT"
@@ -21,7 +21,7 @@ pkgin = []
 
 [dependencies]
 neotales-exec = "0.0.0-alpha.3"
-neotales-ospm-core = { path = "../core", version = "0.0.0-alpha.1" }
+neotales-ospm-core = { path = "../core", version = "0.0.0-alpha.2" }
 serde_json = { version = "1", optional = true }
 
 [lints]

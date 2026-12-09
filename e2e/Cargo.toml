@@ -18,16 +18,16 @@ readme = "README.md"
 # from compiling testcontainers for an empty test binary. The root Cargo.lock
 # still resolves and pins these crates for every platform.
 [target.'cfg(unix)'.dev-dependencies]
-neotales-ospm-lang-tools = { path = "../lang-tools", version = "0.0.0-alpha.1", features = ["cabal", "composer", "dotnet", "gem", "jbang", "luarocks", "mix", "rv", "uv"] }
-neotales-ospm-linux = { path = "../linux", version = "0.0.0-alpha.1", features = ["apt-cli", "dnf-cli"] }
+neotales-ospm-lang-tools = { path = "../lang-tools", version = "0.0.0-alpha.2", features = ["cabal", "composer", "dotnet", "gem", "jbang", "luarocks", "mix", "rv", "uv"] }
+neotales-ospm-linux = { path = "../linux", version = "0.0.0-alpha.2", features = ["apt-cli", "dnf-cli"] }
 # Pinned exactly: a container test harness must not drift with a semver update.
 testcontainers = { version = "=0.28.0", features = ["blocking"] }
 tempfile = "3.27"
 
 [dev-dependencies]
-neotales-ospm-core = { path = "../core", version = "0.0.0-alpha.1" }
-neotales-ospm-unix = { path = "../unix", version = "0.0.0-alpha.1", features = ["macports-cli"] }
-neotales-ospm-windows = { path = "../windows", version = "0.0.0-alpha.1", features = ["chocolatey-cli", "winget-cli", "winget-native"] }
+neotales-ospm-core = { path = "../core", version = "0.0.0-alpha.2" }
+neotales-ospm-unix = { path = "../unix", version = "0.0.0-alpha.2", features = ["macports-cli"] }
+neotales-ospm-windows = { path = "../windows", version = "0.0.0-alpha.2", features = ["chocolatey-cli", "winget-cli", "winget-native"] }
 
 [lints]
 workspace = true
