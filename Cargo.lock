@@ -1411,7 +1411,7 @@ dependencies = [
 
 [[package]]
 name = "neotales-ospm"
-version = "0.0.0-alpha.0"
+version = "0.0.0-alpha.1"
 dependencies = [
  "neotales-ospm-archives",
  "neotales-ospm-core",
@@ -1423,7 +1423,7 @@ dependencies = [
 
 [[package]]
 name = "neotales-ospm-archives"
-version = "0.0.0-alpha.0"
+version = "0.0.0-alpha.1"
 dependencies = [
  "bzip2",
  "flate2",
@@ -1444,7 +1444,7 @@ dependencies = [
 
 [[package]]
 name = "neotales-ospm-core"
-version = "0.0.0-alpha.0"
+version = "0.0.0-alpha.1"
 
 [[package]]
 name = "neotales-ospm-e2e"
@@ -1461,7 +1461,7 @@ dependencies = [
 
 [[package]]
 name = "neotales-ospm-lang-tools"
-version = "0.0.0-alpha.0"
+version = "0.0.0-alpha.1"
 dependencies = [
  "neotales-exec",
  "neotales-ospm-core",
@@ -1472,7 +1472,7 @@ dependencies = [
 
 [[package]]
 name = "neotales-ospm-linux"
-version = "0.0.0-alpha.0"
+version = "0.0.0-alpha.1"
 dependencies = [
  "libloading",
  "neotales-exec",
@@ -1484,7 +1484,7 @@ dependencies = [
 
 [[package]]
 name = "neotales-ospm-linux-shims"
-version = "0.0.0-alpha.0"
+version = "0.0.0-alpha.1"
 dependencies = [
  "apt-pkg-native",
  "libloading",
@@ -1493,7 +1493,7 @@ dependencies = [
 
 [[package]]
 name = "neotales-ospm-unix"
-version = "0.0.0-alpha.0"
+version = "0.0.0-alpha.1"
 dependencies = [
  "neotales-exec",
  "neotales-ospm-core",
@@ -1502,7 +1502,7 @@ dependencies = [
 
 [[package]]
 name = "neotales-ospm-windows"
-version = "0.0.0-alpha.0"
+version = "0.0.0-alpha.1"
 dependencies = [
  "libloading",
  "neotales-exec",

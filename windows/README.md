@@ -6,7 +6,9 @@ By [x0craft](https://github.com/x0craft).
 
 [![Neotales](https://github.com/neotales/brand/raw/main/assets/logo.png)](https://github.com/neotales/rs-ospm)
 
-<!-- badges: crates.io, docs.rs, CI. Add after the first release. -->
+[![crates.io](https://img.shields.io/crates/v/neotales-ospm-windows.svg)](https://crates.io/crates/neotales-ospm-windows)
+[![docs.rs](https://docs.rs/neotales-ospm-windows/badge.svg)](https://docs.rs/neotales-ospm-windows)
+[![CI](https://github.com/neotales/rs-ospm/actions/workflows/ci.yml/badge.svg?branch=dev)](https://github.com/neotales/rs-ospm/actions/workflows/ci.yml)
 
 ## Install 📦
 
@@ -14,8 +16,7 @@ By [x0craft](https://github.com/x0craft).
 cargo add neotales-ospm-windows --features winget-cli
 ```
 
-The first release (`0.0.0-alpha.0`) has not been published yet. All backends
-default to disabled (`default = []`).
+All backends default to disabled (`default = []`).
 
 ## What you can do 🚀
 

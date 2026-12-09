@@ -7,7 +7,9 @@ By [x0craft](https://github.com/x0craft).
 
 [![Neotales](https://github.com/neotales/brand/raw/main/assets/logo.png)](https://github.com/neotales/rs-ospm)
 
-<!-- badges: crates.io, docs.rs, CI. Add after the first release. -->
+[![crates.io](https://img.shields.io/crates/v/neotales-ospm-linux-shims.svg)](https://crates.io/crates/neotales-ospm-linux-shims)
+[![docs.rs](https://docs.rs/neotales-ospm-linux-shims/badge.svg)](https://docs.rs/neotales-ospm-linux-shims)
+[![CI](https://github.com/neotales/rs-ospm/actions/workflows/ci.yml/badge.svg?branch=dev)](https://github.com/neotales/rs-ospm/actions/workflows/ci.yml)
 
 ## Install 📦
 
@@ -15,8 +17,7 @@ By [x0craft](https://github.com/x0craft).
 cargo add neotales-ospm-linux-shims --features pacman
 ```
 
-The first release (`0.0.0-alpha.0`) has not been published yet. All features
-default to disabled (`default = []`).
+All features default to disabled (`default = []`).
 
 ## What you can do 🚀
 

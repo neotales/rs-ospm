@@ -6,15 +6,15 @@ By [x0craft](https://github.com/x0craft).
 
 [![Neotales](https://github.com/neotales/brand/raw/main/assets/logo.png)](https://github.com/neotales/rs-ospm)
 
-<!-- badges: crates.io, docs.rs, CI. Add after the first release. -->
+[![crates.io](https://img.shields.io/crates/v/neotales-ospm-core.svg)](https://crates.io/crates/neotales-ospm-core)
+[![docs.rs](https://docs.rs/neotales-ospm-core/badge.svg)](https://docs.rs/neotales-ospm-core)
+[![CI](https://github.com/neotales/rs-ospm/actions/workflows/ci.yml/badge.svg?branch=dev)](https://github.com/neotales/rs-ospm/actions/workflows/ci.yml)
 
 ## Install 📦
 
 ```sh
 cargo add neotales-ospm-core
 ```
-
-The first release (`0.0.0-alpha.0`) has not been published yet.
 
 ## What you can do 🚀
 

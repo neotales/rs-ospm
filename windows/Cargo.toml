@@ -1,7 +1,7 @@
 [package]
 name = "neotales-ospm-windows"
 description = "Feature-gated MIT Windows package managers, COM API, and installer runners"
-version = "0.0.0-alpha.0"
+version = "0.0.0-alpha.1"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT"
@@ -32,7 +32,7 @@ winget-native = ["dep:libloading"]
 
 [dependencies]
 neotales-exec = { version = "0.0.0-alpha.3", optional = true }
-neotales-ospm-core = { path = "../core", version = "0.0.0-alpha.0" }
+neotales-ospm-core = { path = "../core", version = "0.0.0-alpha.1" }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"], optional = true }
 sha2 = { version = "0.11", optional = true }
 tempfile = { version = "3", optional = true }

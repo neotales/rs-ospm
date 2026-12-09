@@ -78,7 +78,7 @@ jobs:
               echo "registry lookup failed: HTTP $code"
               return 1
             fi
-            for attempt in $(seq 1 15); do
+            for attempt in $(seq 1 20); do
               set +e
               output=$(cargo publish -p "$crate" --locked 2>&1)
               status=$?
@@ -87,8 +87,13 @@ jobs:
               if [ "$status" -eq 0 ] || printf '%s\n' "$output" | grep -Fq 'already uploaded'; then
                 return 0
               fi
-              if printf '%s\n' "$output" | grep -Fq 'failed to select a version for the requirement'; then
-                sleep 20
+              if printf '%s\n' "$output" | grep -Eiq '429|rate limit|too many requests'; then
+                echo "rate-limited publishing $crate (attempt $attempt); waiting 30s"
+                sleep 30
+              elif printf '%s\n' "$output" | grep -Fq 'failed to select a version for the requirement' \
+                || printf '%s\n' "$output" | grep -Fq 'no matching package named'; then
+                echo "index lag publishing $crate (attempt $attempt); waiting 30s"
+                sleep 30
               else
                 return "$status"
               fi
