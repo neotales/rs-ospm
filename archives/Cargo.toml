@@ -39,9 +39,9 @@ globset = { version = "0.4", optional = true }
 neotales-exec = { version = "0.0.0-alpha.3", optional = true }
 neotales-ospm-core = { path = "../core", version = "0.0.0-alpha.1" }
 regex = { version = "1", optional = true }
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"], optional = true }
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "rustls"], optional = true }
 serde = { version = "1", features = ["derive"], optional = true }
-serde-saphyr = { version = "0.0.21", optional = true }
+serde-saphyr = { version = "3", optional = true }
 serde_json = { version = "1", optional = true }
 sha2 = { version = "0.11", optional = true }
 tar = { version = "0.4", optional = true }

@@ -30,6 +30,8 @@ pub mod mint;
 pub mod mix;
 #[cfg(feature = "npm")]
 pub mod npm;
+#[cfg(feature = "pipx")]
+pub mod pipx;
 #[cfg(feature = "pnpm")]
 pub mod pnpm;
 #[cfg(feature = "rv")]
@@ -51,6 +53,7 @@ pub mod uv;
     feature = "mint",
     feature = "mix",
     feature = "npm",
+    feature = "pipx",
     feature = "pnpm",
     feature = "rv",
     feature = "uv",
@@ -112,7 +115,11 @@ mod shared {
     }
 
     pub(crate) fn validate_cli_flag(flag: &str) -> Result<(), &'static str> {
-        if flag.is_empty() || flag.chars().any(|ch| ch.is_control() || ch == '\0') {
+        if flag.trim().is_empty()
+            || flag != flag.trim()
+            || flag.len() > 512
+            || flag.chars().any(|ch| ch.is_control() || ch == '\0')
+        {
             return Err("CLI flag contains invalid or control characters");
         }
         if !windows_argument_is_safe(flag) {
@@ -197,6 +204,7 @@ mod shared {
     feature = "mint",
     feature = "mix",
     feature = "npm",
+    feature = "pipx",
     feature = "pnpm",
     feature = "rv",
     feature = "uv",

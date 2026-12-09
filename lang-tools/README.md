@@ -1,8 +1,8 @@
 # neotales-ospm-lang-tools
 
-Feature-gated MIT crate consolidating 16 programming-language tool CLI backends:
+Feature-gated MIT crate consolidating 17 programming-language tool CLI backends:
 `bun`, `cabal`, `cargo`, `composer`, `deno`, `dotnet`, `gem`, `go`, `jbang`,
-`luarocks`, `mint`, `mix`, `npm`, `pnpm`, `rv`, and `uv`.
+`luarocks`, `mint`, `mix`, `npm`, `pipx`, `pnpm`, `rv`, and `uv`.
 
 By [x0craft](https://github.com/x0craft).
 
@@ -39,7 +39,7 @@ cargo.install(&package)?;
 
 ## Features ⚙️
 
-- **Backends:** `bun`, `cabal`, `cargo`, `composer`, `deno`, `dotnet`, `gem`, `go`, `jbang`, `luarocks`, `mint`, `mix`, `npm`, `pnpm`, `rv`, `uv`
+- **Backends:** `bun`, `cabal`, `cargo`, `composer`, `deno`, `dotnet`, `gem`, `go`, `jbang`, `luarocks`, `mint`, `mix`, `npm`, `pipx`, `pnpm`, `rv`, `uv`
 - **Bundles:** `js` (`bun`, `deno`, `npm`, `pnpm`), `ruby` (`gem`, `rv`), `all`
 
 ## Licence 📄

@@ -41,9 +41,9 @@ where
 ## Features ⚙️
 
 - `archives`: re-exports `neotales-ospm-archives` as `archives` (with `all` features)
-- `lang-tools`: re-exports `neotales-ospm-lang-tools` as `lang_tools` (with `all` features)
-- `linux`: re-exports `neotales-ospm-linux` as `linux` (with `all` features)
-- `unix`: re-exports `neotales-ospm-unix` as `unix` (with `all` features)
+- `lang-tools`: re-exports `neotales-ospm-lang-tools` as `lang_tools` (with `all` features, including `bun`, `cargo`, `pipx`, `uv`, etc.)
+- `linux`: re-exports `neotales-ospm-linux` as `linux` (with `all` features, including `apk-cli`, `apt-cli`, `dnf-cli`, `zypper-cli`, etc.)
+- `unix`: re-exports `neotales-ospm-unix` as `unix` (with `all` features, including `brew`, `macports-cli`, `freebsd-ports`, `pkgin`)
 - `windows`: re-exports `neotales-ospm-windows` as `windows` (with `all` features)
 - `all`: enables all five domain modules
 

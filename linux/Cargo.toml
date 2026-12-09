@@ -14,6 +14,7 @@ categories = ["os"]
 [features]
 default = []
 all = [
+    "apk-cli",
     "apt-cli",
     "apt-native",
     "aur",
@@ -24,8 +25,10 @@ all = [
     "pacman-native",
     "rpm-native",
     "yum-cli",
+    "zypper-cli",
 ]
-all-cli = ["apt-cli", "dnf-cli", "flatpak-cli", "pacman-cli", "yum-cli"]
+all-cli = ["apk-cli", "apt-cli", "dnf-cli", "flatpak-cli", "pacman-cli", "yum-cli", "zypper-cli"]
+apk-cli = ["dep:neotales-exec"]
 apt-cli = ["dep:neotales-exec"]
 apt-native = ["dep:libloading"]
 aur = ["dep:neotales-exec", "dep:reqwest", "dep:serde", "dep:serde_json"]
@@ -36,12 +39,13 @@ pacman-cli = ["dep:neotales-exec"]
 pacman-native = ["dep:libloading"]
 rpm-native = ["dep:libloading"]
 yum-cli = ["dep:neotales-exec"]
+zypper-cli = ["dep:neotales-exec"]
 
 [dependencies]
 libloading = { version = "0.8", optional = true }
 neotales-exec = { version = "0.0.0-alpha.3", optional = true }
 neotales-ospm-core = { path = "../core", version = "0.0.0-alpha.1" }
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"], optional = true }
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "json", "rustls"], optional = true }
 serde = { version = "1", features = ["derive"], optional = true }
 serde_json = { version = "1", optional = true }
 

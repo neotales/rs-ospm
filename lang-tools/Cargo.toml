@@ -27,6 +27,7 @@ all = [
     "mint",
     "mix",
     "npm",
+    "pipx",
     "pnpm",
     "rv",
     "uv",
@@ -45,6 +46,7 @@ luarocks = ["dep:neotales-exec"]
 mint = ["dep:neotales-exec"]
 mix = ["dep:neotales-exec"]
 npm = ["dep:neotales-exec"]
+pipx = ["dep:neotales-exec", "dep:serde_json"]
 pnpm = ["dep:neotales-exec", "dep:serde_json"]
 ruby = ["gem", "rv"]
 rv = ["dep:neotales-exec", "dep:serde_json"]

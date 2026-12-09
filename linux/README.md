@@ -37,7 +37,7 @@ println!("Found {} matching package(s)", installed.len());
 
 ## Features ⚙️
 
-- **CLI backends:** `apt-cli`, `pacman-cli`, `dnf-cli`, `yum-cli`, `flatpak-cli`, `aur`
+- **CLI backends:** `apk-cli`, `apt-cli`, `pacman-cli`, `dnf-cli`, `yum-cli`, `zypper-cli`, `flatpak-cli`, `aur`
 - **Presets:** `all-cli` (all CLI backends except AUR), `all` (every CLI and native client)
 - **Dynamic LGPL shim clients:** `apt-native`, `pacman-native`, `rpm-native`, `flatpak-native`
 
