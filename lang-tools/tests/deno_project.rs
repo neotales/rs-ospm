@@ -31,7 +31,7 @@ fn add_project_pins_exactly_and_runs_in_the_project_directory() {
         fake.args(),
         vec!["add", "--save-exact", "jsr:@example/tool@1.2.3",]
     );
-    assert_eq!(fake.cwd(), project);
+    assert_eq!(fake.cwd(), fs::canonicalize(&project).unwrap());
 }
 
 #[test]
@@ -72,7 +72,7 @@ fn remove_project_passes_the_package_name() {
     with_deno_retry(|| deno.remove_project(&name)).unwrap();
 
     assert_eq!(fake.args(), vec!["remove", "@example/tool"]);
-    assert_eq!(fake.cwd(), project);
+    assert_eq!(fake.cwd(), fs::canonicalize(&project).unwrap());
 }
 
 #[test]
@@ -86,7 +86,7 @@ fn install_project_runs_plain_install() {
     with_deno_retry(|| deno.install_project()).unwrap();
 
     assert_eq!(fake.args(), vec!["install"]);
-    assert_eq!(fake.cwd(), project);
+    assert_eq!(fake.cwd(), fs::canonicalize(&project).unwrap());
 }
 
 #[test]

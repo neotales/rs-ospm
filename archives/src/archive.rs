@@ -754,32 +754,34 @@ fn install_inner(file: &mut File, options: &InstallOptions) -> Result<PathBuf, I
     }
     let scan = ScanBudget::new(options.max_scan_bytes);
     let mut staged = NamedTempFile::new_in(&options.target_dir)?;
-    let mut script_stage = match &options.archive_script {
-        Some(script) => {
-            #[cfg(not(unix))]
-            {
-                let _ = script;
-                return Err(InstallError::Invalid(
-                    "archive scripts are not supported on this platform",
-                ));
+    let mut script_stage: Option<(Matcher, tempfile::TempDir, NamedTempFile)> =
+        match &options.archive_script {
+            Some(script) => {
+                #[cfg(not(unix))]
+                {
+                    let _ = script;
+                    return Err(InstallError::Invalid(
+                        "archive scripts are not supported on this platform",
+                    ));
+                }
+                #[cfg(unix)]
+                {
+                    let matcher = Matcher::new(&script.selector)?;
+                    let dir = tempfile::TempDir::new()?;
+                    let staged = NamedTempFile::new_in(dir.path())?;
+                    Some((matcher, dir, staged))
+                }
             }
-            #[cfg(unix)]
-            {
-                let matcher = Matcher::new(&script.selector)?;
-                let dir = tempfile::TempDir::new()?;
-                let staged = NamedTempFile::new_in(dir.path())?;
-                Some((matcher, dir, staged))
-            }
-        }
-        None => None,
-    };
+            None => None,
+        };
     let script_ref = script_stage.as_mut().map(|(m, _, f)| (&*m, f));
     let selected = select_members(file, options, &matcher, &mut staged, script_ref, &scan)?;
     let finalized_script = match script_stage {
-        Some((_, dir, mut script_staged)) => {
+        Some((_, dir, script_staged)) => {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
+                let mut script_staged = script_staged;
                 script_staged
                     .as_file()
                     .set_permissions(std::fs::Permissions::from_mode(0o700))?;
