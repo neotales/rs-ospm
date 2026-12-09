@@ -12,7 +12,7 @@ use neotales_ospm_core::{
     Update, UpdateSources,
 };
 
-use crate::exec_err_to_io;
+use crate::{bound_capture, bound_status, exec_err_to_io, validate_cli_flags};
 
 /// Flatpak installation target scope.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -164,18 +164,22 @@ impl Flatpak {
         options: &ActionOptions,
     ) -> Result<(), FlatpakError> {
         reject_action_extra(options)?;
+        if !validate_cli_flags(&options.flags) {
+            return Err(FlatpakError::InvalidQuery);
+        }
         validate_app_id(package.as_str())?;
         let mut cmd = self.command().arg(verb).arg(self.scope.as_flag());
         if self.noninteractive {
             cmd = cmd.arg("--noninteractive");
         }
-        cmd = cmd
-            .args(&options.flags)
-            .arg("--")
-            .arg(package.as_str())
-            .stdin(Stdio::inherit())
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::piped());
+        cmd = bound_status(
+            cmd.args(&options.flags)
+                .arg("--")
+                .arg(package.as_str())
+                .stdin(Stdio::inherit())
+                .stdout(Stdio::inherit())
+                .stderr(Stdio::piped()),
+        );
         check(
             cmd.exec()
                 .map_err(|err| FlatpakError::Io(exec_err_to_io(err)))?,
@@ -183,14 +187,18 @@ impl Flatpak {
     }
 
     fn text_output(&self, args: &[&str], flags: &[String]) -> Result<String, FlatpakError> {
-        let output = self
-            .command()
-            .args(args)
-            .args(flags)
-            .env("LC_ALL", "C")
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|err| FlatpakError::Io(exec_err_to_io(err)))?;
+        if !validate_cli_flags(flags) {
+            return Err(FlatpakError::InvalidQuery);
+        }
+        let output = bound_capture(
+            self.command()
+                .args(args)
+                .args(flags)
+                .env("LC_ALL", "C")
+                .stdin(Stdio::null()),
+        )
+        .output()
+        .map_err(|err| FlatpakError::Io(exec_err_to_io(err)))?;
         check_capture(output)
     }
 }
@@ -236,6 +244,9 @@ impl UpdateSources for Flatpak {
 
     fn update_sources_with_options(&self, options: &ActionOptions) -> Result<(), Self::Error> {
         reject_action_extra(options)?;
+        if !validate_cli_flags(&options.flags) {
+            return Err(FlatpakError::InvalidQuery);
+        }
         let mut cmd = self
             .command()
             .args(["update", self.scope.as_flag(), "--appstream"]);
@@ -243,12 +254,14 @@ impl UpdateSources for Flatpak {
             cmd = cmd.arg("--noninteractive");
         }
         check(
-            cmd.args(&options.flags)
-                .stdin(Stdio::inherit())
-                .stdout(Stdio::inherit())
-                .stderr(Stdio::piped())
-                .exec()
-                .map_err(|err| FlatpakError::Io(exec_err_to_io(err)))?,
+            bound_status(
+                cmd.args(&options.flags)
+                    .stdin(Stdio::inherit())
+                    .stdout(Stdio::inherit())
+                    .stderr(Stdio::piped()),
+            )
+            .exec()
+            .map_err(|err| FlatpakError::Io(exec_err_to_io(err)))?,
         )
     }
 }
@@ -292,15 +305,19 @@ impl Search for Flatpak {
     fn search(&self, query: &str, options: &QueryOptions) -> Result<Vec<Package>, Self::Error> {
         reject_extra(options)?;
         validate_query(query, false)?;
-        let output = self
-            .command()
-            .args(["search", "--columns=application,version"])
-            .args(&options.flags)
-            .args(["--", query])
-            .env("LC_ALL", "C")
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|err| FlatpakError::Io(exec_err_to_io(err)))?;
+        if !validate_cli_flags(&options.flags) {
+            return Err(FlatpakError::InvalidQuery);
+        }
+        let output = bound_capture(
+            self.command()
+                .args(["search", "--columns=application,version"])
+                .args(&options.flags)
+                .args(["--", query])
+                .env("LC_ALL", "C")
+                .stdin(Stdio::null()),
+        )
+        .output()
+        .map_err(|err| FlatpakError::Io(exec_err_to_io(err)))?;
         let stdout = check_capture(output)?;
         Ok(parse_tab_delimited(
             &stdout,
@@ -320,6 +337,9 @@ fn reject_extra(options: &QueryOptions) -> Result<(), FlatpakError> {
 fn reject_action_extra(options: &ActionOptions) -> Result<(), FlatpakError> {
     if let Some(key) = options.extra.keys().next() {
         return Err(FlatpakError::UnsupportedOption(key.clone()));
+    }
+    if options.version.is_some() {
+        return Err(FlatpakError::UnsupportedOption("version".to_owned()));
     }
     Ok(())
 }
@@ -352,9 +372,13 @@ fn parse_tab_delimited(stdout: &str, query: &str, wanted_ver: Option<&str>) -> V
             continue;
         }
         let mut cols = trimmed.split('\t');
-        let Some(name) = cols.next() else {
+        let Some(raw_name) = cols.next() else {
             continue;
         };
+        let name = raw_name.trim();
+        if name.is_empty() || name.contains(char::is_whitespace) {
+            continue;
+        }
         let version = cols.next().unwrap_or("").trim().to_owned();
         if !q_lower.is_empty() && !name.to_ascii_lowercase().contains(&q_lower) {
             continue;
@@ -363,7 +387,7 @@ fn parse_tab_delimited(stdout: &str, query: &str, wanted_ver: Option<&str>) -> V
             continue;
         }
         pkgs.push(Package {
-            name: name.trim().to_owned(),
+            name: name.to_owned(),
             version,
             metadata: BTreeMap::new(),
         });

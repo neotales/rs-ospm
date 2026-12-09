@@ -1,11 +1,15 @@
 //! GitLab release discovery and verified asset installation.
 use std::fmt;
+use std::io::Read;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use crate::archive::{InstallError, InstallOptions, install_https};
-use crate::release::{Asset, AssetOptions, SelectionError, Target, select_asset};
+use crate::archive::{InstallError, InstallOptions, install_https, validate_https_url};
+use crate::release::{AssetOptions, SelectionError, Target, select_asset_index};
 use serde::Deserialize;
+
+/// Maximum JSON response size accepted from the GitLab API (8 MiB).
+const MAX_API_JSON_BYTES: u64 = 8 * 1024 * 1024;
 
 /// A GitLab release.
 #[derive(Clone, Debug, Deserialize)]
@@ -77,7 +81,15 @@ impl std::error::Error for Error {
 /// `Url::path_segments_mut` omits `.` and `..` segments, so accepting them
 /// would request a different endpoint than the caller named.
 fn validate_segment(value: &str, message: &'static str) -> Result<(), Error> {
-    if value.is_empty() || value == "." || value == ".." {
+    if value.is_empty()
+        || value == "."
+        || value == ".."
+        || value.chars().any(char::is_control)
+        || value.contains(['\\', '?'])
+        || value
+            .split(['/', '\\'])
+            .any(|part| part == "." || part == "..")
+    {
         return Err(Error::Invalid(message));
     }
     Ok(())
@@ -88,7 +100,12 @@ fn validate_segment(value: &str, message: &'static str) -> Result<(), Error> {
 /// `project` is pushed as one encoded segment, so `group/project` is valid,
 /// but an empty component or a `.`/`..` component is not.
 fn validate_project(project: &str) -> Result<(), Error> {
-    if project.is_empty() || project == "." || project == ".." {
+    if project.is_empty()
+        || project == "."
+        || project == ".."
+        || project.chars().any(char::is_control)
+        || project.contains(['\\', '?', '#'])
+    {
         return Err(Error::Invalid("project must not be empty, '.', or '..'"));
     }
     if project
@@ -137,29 +154,26 @@ impl Gitlab {
     /// Configure an HTTPS API base, including `/api/v4/`.
     pub fn with_api_base(api: &str) -> Result<Self, Error> {
         let api = reqwest::Url::parse(api).map_err(|_| Error::Invalid("invalid API URL"))?;
-        if api.scheme() != "https"
-            || api.cannot_be_a_base()
-            || api.query().is_some()
-            || api.fragment().is_some()
-            || !api.username().is_empty()
-            || api.password().is_some()
-        {
+        if !validate_https_url(&api, false) || api.query().is_some() || api.fragment().is_some() {
             return Err(Error::Invalid(
-                "API URL must be an HTTPS base without credentials, query, or fragment",
+                "API URL must be an HTTPS base without credentials, query, fragment, or private addresses",
             ));
         }
         let client = reqwest::blocking::Client::builder()
             .user_agent("neotales-ospm-gitlab")
+            .https_only(true)
             .timeout(Duration::from_secs(30))
             .redirect(reqwest::redirect::Policy::custom(|attempt| {
-                if should_follow_redirect(attempt.previous().len(), attempt.url().scheme()) {
+                if should_follow_redirect(attempt.previous().len(), attempt.url().scheme())
+                    && validate_https_url(attempt.url(), false)
+                {
                     attempt.follow()
                 } else {
                     attempt.stop()
                 }
             }))
             .build()
-            .map_err(Error::Http)?;
+            .map_err(|e| Error::Http(e.without_url()))?;
         Ok(Self { api, client })
     }
 
@@ -168,9 +182,27 @@ impl Gitlab {
     /// `project` is a numeric ID or a full `namespace/project` path.
     pub fn release(&self, project: &str, tag: Option<&str>) -> Result<Release, Error> {
         let url = self.endpoint(project, tag)?;
-        let response = self.client.get(url).send().map_err(Error::Http)?;
+        let response = self
+            .client
+            .get(url)
+            .send()
+            .map_err(|e| Error::Http(e.without_url()))?;
         ensure_success(response.status())?;
-        response.json().map_err(Error::Http)
+        if response
+            .content_length()
+            .is_some_and(|len| len > MAX_API_JSON_BYTES)
+        {
+            return Err(Error::Invalid("GitLab API response exceeded 8 MiB limit"));
+        }
+        let mut buf = Vec::new();
+        response
+            .take(MAX_API_JSON_BYTES + 1)
+            .read_to_end(&mut buf)
+            .map_err(|_| Error::Invalid("failed to read GitLab API response"))?;
+        if buf.len() as u64 > MAX_API_JSON_BYTES {
+            return Err(Error::Invalid("GitLab API response exceeded 8 MiB limit"));
+        }
+        serde_json::from_slice(&buf).map_err(|_| Error::Invalid("invalid GitLab release JSON"))
     }
 
     /// Build the API URL for a project release.
@@ -208,21 +240,13 @@ impl Gitlab {
 impl Release {
     /// Select an asset using the release tag as the template version.
     pub fn select(&self, target: &Target, options: &AssetOptions) -> Result<&ReleaseLink, Error> {
-        let assets: Vec<Asset> = self
-            .assets
-            .links
-            .iter()
-            .map(|a| Asset {
-                name: a.name.clone(),
-                url: a.url.clone(),
-            })
-            .collect();
-        let selected =
-            select_asset(&assets, target, &self.tag_name, options).map_err(Error::Selection)?;
-        let index = assets
-            .iter()
-            .position(|a| std::ptr::eq(a, selected))
-            .ok_or(Error::Invalid("selected asset missing"))?;
+        let index = select_asset_index(
+            self.assets.links.iter().map(|a| a.name.as_str()),
+            target,
+            &self.tag_name,
+            options,
+        )
+        .map_err(Error::Selection)?;
         Ok(&self.assets.links[index])
     }
 

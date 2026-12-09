@@ -16,12 +16,12 @@ use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::{ExitStatus, Stdio};
+use std::process::ExitStatus;
 
 use neotales_exec::Command;
 use serde_json::Value;
 
-use crate::exec_err_to_io;
+use crate::{bound_capture, sanitize_stderr, validate_cli_flags_os};
 
 /// A Bun executable invoked as an external process.
 ///
@@ -130,7 +130,9 @@ impl Bun {
     /// caller. This method does not execute the command.
     pub fn project_command(&self) -> Command {
         let mut command = self.command();
-        if let Some(directory) = &self.project_directory {
+        if let Some(directory) = &self.project_directory
+            && !directory.as_os_str().is_empty()
+        {
             command = command.current_dir(directory);
         }
         command
@@ -151,9 +153,10 @@ impl Bun {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
+        let flags = collect_valid_flags(flags)?;
         let mut command = self.command().args(["add", "--global"]);
         command = with_exactness(command, package)
-            .args(flags)
+            .args(&flags)
             .arg(package.argument());
         run(command)
     }
@@ -173,10 +176,11 @@ impl Bun {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
+        let flags = collect_valid_flags(flags)?;
         let command = self
             .command()
             .args(["remove", "--global"])
-            .args(flags)
+            .args(&flags)
             .arg(package.as_str());
         run(command)
     }
@@ -220,9 +224,10 @@ impl Bun {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
+        let flags = collect_valid_flags(flags)?;
         let mut command = self.project_command().args(["add", section.flag()]);
         command = with_exactness(command, package)
-            .args(flags)
+            .args(&flags)
             .arg(package.argument());
         run(command)
     }
@@ -242,10 +247,11 @@ impl Bun {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
+        let flags = collect_valid_flags(flags)?;
         let command = self
             .project_command()
             .arg("remove")
-            .args(flags)
+            .args(&flags)
             .arg(package.as_str());
         run(command)
     }
@@ -261,14 +267,20 @@ impl Bun {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
-        let command = self.project_command().arg("install").args(flags);
+        let flags = collect_valid_flags(flags)?;
+        let command = self.project_command().arg("install").args(&flags);
         run(command)
     }
 
     /// Reads the dependency sections of the configured project's manifest.
     pub fn list_project(&self) -> Result<DeclaredDependencies, BunError> {
         let directory = match &self.project_directory {
-            Some(directory) => directory.clone(),
+            Some(directory) => {
+                if directory.as_os_str().is_empty() {
+                    return Err(BunError::DirectoryInvalid(directory.clone()));
+                }
+                directory.clone()
+            }
             None => std::env::current_dir().map_err(BunError::Io)?,
         };
         match path_kind(&directory)? {
@@ -299,22 +311,23 @@ impl Bun {
     }
 
     fn list_global_with_bun(&self) -> Result<DeclaredDependencies, BunError> {
-        let output = self
-            .command()
-            .args(["pm", "pkg", "get", "--global"])
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|err| BunError::Io(exec_err_to_io(err)))?;
-        if output.status.success() {
-            let value =
-                serde_json::from_slice(&output.stdout).map_err(|_| BunError::InvalidOutput)?;
-            return parse_declared_dependencies(&value);
-        }
-        Err(BunError::Exit {
-            status: output.status,
-            stderr: output.stderr,
-        })
+        let value = run_json(self.command().args(["pm", "pkg", "get", "--global"]))?;
+        parse_declared_dependencies(&value)
     }
+}
+
+fn collect_valid_flags<I, S>(flags: I) -> Result<Vec<std::ffi::OsString>, BunError>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    let flags: Vec<std::ffi::OsString> = flags
+        .into_iter()
+        .map(|s| s.as_ref().to_os_string())
+        .collect();
+    validate_cli_flags_os(&flags)
+        .map_err(|msg| BunError::Io(io::Error::new(io::ErrorKind::InvalidInput, msg)))?;
+    Ok(flags)
 }
 
 fn with_exactness(command: Command, package: &PackageSpec) -> Command {
@@ -326,18 +339,12 @@ fn with_exactness(command: Command, package: &PackageSpec) -> Command {
 }
 
 fn run(command: Command) -> Result<(), BunError> {
-    let output = command
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|err| BunError::Io(exec_err_to_io(err)))?;
+    let output = bound_capture(command).map_err(BunError::Io)?;
     check_status(output.status, output.stderr)
 }
 
 fn run_json(command: Command) -> Result<Value, BunError> {
-    let output = command
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|err| BunError::Io(exec_err_to_io(err)))?;
+    let output = bound_capture(command).map_err(BunError::Io)?;
     check_status(output.status, output.stderr)?;
     serde_json::from_slice(&output.stdout).map_err(|_| BunError::InvalidOutput)
 }
@@ -346,7 +353,10 @@ fn check_status(status: ExitStatus, stderr: Vec<u8>) -> Result<(), BunError> {
     if status.success() {
         Ok(())
     } else {
-        Err(BunError::Exit { status, stderr })
+        Err(BunError::Exit {
+            status,
+            stderr: sanitize_stderr(&stderr),
+        })
     }
 }
 

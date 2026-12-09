@@ -129,3 +129,21 @@ fn install_with_options_passes_extra_flags_and_fires_exec_logger() {
     );
     assert!(seen.load(Ordering::SeqCst) >= 1);
 }
+
+#[test]
+fn remove_rejects_version_and_empty_install_root_fails() {
+    let cargo = Cargo::with_executable("/nonexistent/cargo");
+    let err = cargo
+        .remove_with_options(
+            &package("ripgrep"),
+            &ActionOptions::new().with_version("1.2.3"),
+        )
+        .unwrap_err();
+    assert!(matches!(err, CargoError::UnsupportedOption(ref k) if k == "version"));
+
+    let empty_root = Cargo::with_executable("/nonexistent/cargo").with_install_root("");
+    let err = empty_root
+        .install_with_options(&package("ripgrep"), &ActionOptions::default())
+        .unwrap_err();
+    assert!(matches!(err, CargoError::InvalidOption { ref key, .. } if key == "install_root"));
+}

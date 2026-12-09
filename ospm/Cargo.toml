@@ -8,6 +8,7 @@ license = "MIT"
 authors = ["x0craft"]
 repository = "https://github.com/neotales/rs-ospm"
 readme = "README.md"
+keywords = ["package-manager", "ospm", "linux", "windows", "macos"]
 categories = ["os"]
 
 [features]

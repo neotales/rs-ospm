@@ -156,6 +156,7 @@ fn script_urls_must_be_https_and_carry_no_credentials() {
         "https://",
         "https://user:pass@example.test/tool.ts",
         "https://example.test/a\"b",
+        "https://example.test/with space.ts",
     ] {
         assert!(
             ScriptSource::url(url).is_err(),

@@ -367,6 +367,9 @@ impl fmt::Display for Error {
 }
 impl std::error::Error for Error {}
 
+/// Maximum size accepted when parsing an Aqua registry YAML document.
+const MAX_REGISTRY_YAML_BYTES: usize = 16 * 1024 * 1024;
+
 impl Registry {
     /// Parse a registry.
     ///
@@ -375,15 +378,19 @@ impl Registry {
     /// `github_artifact_attestations`, and `github_immutable_release` are
     /// rejected here, including when nested in a checksum block.
     pub fn parse(yaml: &str) -> Result<Self, Error> {
+        if yaml.len() > MAX_REGISTRY_YAML_BYTES {
+            return Err(Error::Yaml("registry YAML exceeds size limit".to_owned()));
+        }
         serde_saphyr::from_str(yaml).map_err(|e| Error::Yaml(e.to_string()))
     }
 
     /// Select one recipe by its `owner/repository` identifier.
     pub fn package(&self, id: &str) -> Result<&Recipe, Error> {
-        let mut found = self
-            .packages
-            .iter()
-            .filter(|p| format!("{}/{}", p.repo_owner, p.repo_name) == id);
+        let mut found = self.packages.iter().filter(|p| {
+            id.strip_prefix(&p.repo_owner)
+                .and_then(|rest| rest.strip_prefix('/'))
+                .is_some_and(|rest| rest == p.repo_name)
+        });
         let recipe = found.next().ok_or(Error::Package)?;
         if found.next().is_some() {
             return Err(Error::Package);
@@ -499,7 +506,7 @@ impl Recipe {
         if effective.kind != "github_release" {
             return Err(Error::Unsupported("package type"));
         }
-        if effective.repo_owner.is_empty() || effective.repo_name.is_empty() {
+        if !valid_repo_segment(&effective.repo_owner) || !valid_repo_segment(&effective.repo_name) {
             return Err(Error::Unsupported("repository"));
         }
         if effective
@@ -743,7 +750,7 @@ impl Plan {
             .release(&self.owner, &self.repository, Some(&self.tag))
             .map_err(Error::Github)?;
         let selection = AssetOptions {
-            template: Some(self.asset.clone()),
+            exact_name: Some(self.asset.clone()),
             ..Default::default()
         };
         release
@@ -960,16 +967,20 @@ fn build_checksum(
                 .as_deref()
                 .filter(|value| !value.is_empty())
                 .ok_or(Error::Unsupported("checksum URL"))?;
-            (
+            let rendered = render(
+                template,
+                render_values,
+                Some(asset),
+                Some(remove_extension(asset)),
                 None,
-                Some(render(
-                    template,
-                    render_values,
-                    Some(asset),
-                    Some(remove_extension(asset)),
-                    None,
-                )?),
-            )
+            )?;
+            let Ok(parsed) = reqwest::Url::parse(&rendered) else {
+                return Err(Error::Unsupported("checksum URL"));
+            };
+            if !crate::archive::validate_https_url(&parsed, false) {
+                return Err(Error::Unsupported("checksum URL"));
+            }
+            (None, Some(rendered))
         }
         _ => return Err(Error::Unsupported("checksum type")),
     };
@@ -992,9 +1003,17 @@ fn build_checksum(
         if pattern.checksum.is_empty() {
             return Err(Error::Unsupported("checksum pattern"));
         }
-        regex::Regex::new(&pattern.checksum).map_err(|_| Error::Unsupported("checksum pattern"))?;
+        regex::RegexBuilder::new(&pattern.checksum)
+            .size_limit(64 * 1024)
+            .dfa_size_limit(64 * 1024)
+            .build()
+            .map_err(|_| Error::Unsupported("checksum pattern"))?;
         if let Some(file) = pattern.file.as_deref().filter(|value| !value.is_empty()) {
-            regex::Regex::new(file).map_err(|_| Error::Unsupported("checksum pattern"))?;
+            regex::RegexBuilder::new(file)
+                .size_limit(64 * 1024)
+                .dfa_size_limit(64 * 1024)
+                .build()
+                .map_err(|_| Error::Unsupported("checksum pattern"))?;
         }
         (Some(pattern.checksum.clone()), pattern.file.clone())
     } else {
@@ -1134,12 +1153,30 @@ const EXTENSIONS: &[&str] = &[
     "tar",
 ];
 
+/// Return true when `value` ends with `.<suffix>` without allocating.
+fn has_dot_suffix(value: &str, suffix: &str) -> bool {
+    !suffix.is_empty()
+        && value.len() > suffix.len()
+        && value.ends_with(suffix)
+        && value.as_bytes()[value.len() - suffix.len() - 1] == b'.'
+}
+
+/// Reject empty, dot-segment, whitespace, or separator-bearing repository identifiers.
+fn valid_repo_segment(value: &str) -> bool {
+    !value.is_empty()
+        && value != "."
+        && value != ".."
+        && value.bytes().all(|byte| {
+            byte > 0x20 && byte != 0x7f && !matches!(byte, b'/' | b'\\' | b'?' | b'#' | b'%')
+        })
+}
+
 /// Find a known archive extension at the end of a name.
 fn asset_extension(asset: &str) -> Option<&'static str> {
     EXTENSIONS
         .iter()
         .copied()
-        .find(|extension| asset.ends_with(&format!(".{extension}")))
+        .find(|extension| has_dot_suffix(asset, extension))
 }
 
 /// Remove a known archive extension, or return the name unchanged.
@@ -1155,7 +1192,7 @@ fn append_extension(asset: &str, format: &str) -> String {
     if asset_extension(asset).is_some() || format.is_empty() || format == "raw" {
         return asset.to_owned();
     }
-    if asset.ends_with(&format!(".{format}")) {
+    if has_dot_suffix(asset, format) {
         return asset.to_owned();
     }
     format!("{asset}.{format}")

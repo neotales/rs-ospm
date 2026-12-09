@@ -8,6 +8,8 @@ license = "LGPL-2.1-or-later"
 authors = ["x0craft"]
 repository = "https://github.com/neotales/rs-ospm"
 readme = "README.md"
+keywords = ["apt", "pacman", "rpm", "flatpak", "ffi"]
+categories = ["os", "api-bindings"]
 
 [lib]
 crate-type = ["cdylib", "rlib"]

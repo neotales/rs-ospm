@@ -8,6 +8,7 @@ license = "MIT"
 authors = ["x0craft"]
 repository = "https://github.com/neotales/rs-ospm"
 readme = "README.md"
+keywords = ["package-manager", "cargo", "npm", "uv", "cli"]
 categories = ["os"]
 
 [features]
@@ -30,27 +31,27 @@ all = [
     "rv",
     "uv",
 ]
-bun = ["dep:serde_json"]
-cabal = []
-cargo = []
-composer = ["dep:serde", "dep:serde_json"]
-deno = []
-dotnet = []
-gem = []
-go = []
-jbang = []
+bun = ["dep:neotales-exec", "dep:serde_json"]
+cabal = ["dep:neotales-exec"]
+cargo = ["dep:neotales-exec"]
+composer = ["dep:neotales-exec", "dep:serde", "dep:serde_json"]
+deno = ["dep:neotales-exec"]
+dotnet = ["dep:neotales-exec"]
+gem = ["dep:neotales-exec"]
+go = ["dep:neotales-exec"]
+jbang = ["dep:neotales-exec"]
 js = ["bun", "deno", "npm", "pnpm"]
-luarocks = []
-mint = []
-mix = []
-npm = []
-pnpm = ["dep:serde_json"]
+luarocks = ["dep:neotales-exec"]
+mint = ["dep:neotales-exec"]
+mix = ["dep:neotales-exec"]
+npm = ["dep:neotales-exec"]
+pnpm = ["dep:neotales-exec", "dep:serde_json"]
 ruby = ["gem", "rv"]
-rv = ["dep:serde_json"]
-uv = []
+rv = ["dep:neotales-exec", "dep:serde_json"]
+uv = ["dep:neotales-exec"]
 
 [dependencies]
-neotales-exec = "0.0.0-alpha.3"
+neotales-exec = { version = "0.0.0-alpha.3", optional = true }
 neotales-ospm-core = { path = "../core", version = "0.0.0-alpha.0" }
 serde = { version = "1", features = ["derive"], optional = true }
 serde_json = { version = "1", optional = true }

@@ -32,6 +32,11 @@ pub(crate) struct Context<'a> {
 }
 
 /// One token in a template action.
+const MAX_TEMPLATE_BYTES: usize = 16 * 1024;
+const MAX_TEMPLATE_TOKENS: usize = 128;
+const MAX_TEMPLATE_PIPES: usize = 32;
+const MAX_TEMPLATE_OUTPUT_BYTES: usize = 16 * 1024;
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum Token {
     Ident(String),
@@ -41,13 +46,23 @@ enum Token {
 
 /// Tokenize the text between `{{` and `}}`.
 fn tokenize(input: &str) -> Result<Vec<Token>, ()> {
+    if input.len() > MAX_TEMPLATE_BYTES {
+        return Err(());
+    }
     let mut chars = input.chars().peekable();
     let mut tokens = Vec::new();
+    let push_token = |tokens: &mut Vec<Token>, token: Token| -> Result<(), ()> {
+        if tokens.len() >= MAX_TEMPLATE_TOKENS {
+            return Err(());
+        }
+        tokens.push(token);
+        Ok(())
+    };
     while let Some(ch) = chars.next() {
         match ch {
             ch if ch.is_whitespace() => {}
-            '|' => tokens.push(Token::Pipe),
-            '"' => tokens.push(Token::Str(read_string(&mut chars)?)),
+            '|' => push_token(&mut tokens, Token::Pipe)?,
+            '"' => push_token(&mut tokens, Token::Str(read_string(&mut chars)?))?,
             ch if ch.is_ascii_alphanumeric() || ch == '_' || ch == '.' => {
                 let mut ident = String::new();
                 ident.push(ch);
@@ -57,7 +72,7 @@ fn tokenize(input: &str) -> Result<Vec<Token>, ()> {
                     ident.push(next);
                     chars.next();
                 }
-                tokens.push(Token::Ident(ident));
+                push_token(&mut tokens, Token::Ident(ident))?;
             }
             _ => return Err(()),
         }
@@ -146,9 +161,21 @@ fn variable(name: &str, context: &Context<'_>) -> Result<String, ()> {
     }
 }
 
+/// Append `part` to `output` if the combined length fits within the template budget.
+fn push_bounded(output: &mut String, part: &str) -> Result<(), ()> {
+    let next = output
+        .len()
+        .checked_add(part.len())
+        .filter(|len| *len <= MAX_TEMPLATE_OUTPUT_BYTES)
+        .ok_or(())?;
+    output.reserve(next - output.len());
+    output.push_str(part);
+    Ok(())
+}
+
 /// Apply a supported template function.
 fn apply(function: &str, arguments: &[String]) -> Result<String, ()> {
-    match (function, arguments) {
+    let result = match (function, arguments) {
         ("trimV", [value]) => Ok(value.strip_prefix('v').unwrap_or(value).to_owned()),
         ("trimPrefix", [prefix, value]) => {
             Ok(value.strip_prefix(prefix).unwrap_or(value).to_owned())
@@ -156,50 +183,90 @@ fn apply(function: &str, arguments: &[String]) -> Result<String, ()> {
         ("trimSuffix", [suffix, value]) => {
             Ok(value.strip_suffix(suffix).unwrap_or(value).to_owned())
         }
-        ("replace", [old, new, value]) => Ok(value.replace(old.as_str(), new)),
-        ("title", [value]) => Ok(value
-            .split(' ')
-            .map(|word| {
-                let mut characters = word.chars();
-                match characters.next() {
-                    Some(first) => first.to_uppercase().collect::<String>() + characters.as_str(),
-                    None => String::new(),
+        ("replace", [old, new, value]) => {
+            let estimated = if old.is_empty() {
+                value.len().saturating_add(
+                    value
+                        .chars()
+                        .count()
+                        .saturating_add(1)
+                        .saturating_mul(new.len()),
+                )
+            } else if new.len() > old.len() {
+                let count = value.matches(old.as_str()).count();
+                value
+                    .len()
+                    .saturating_add(count.saturating_mul(new.len() - old.len()))
+            } else {
+                value.len()
+            };
+            if estimated > MAX_TEMPLATE_OUTPUT_BYTES {
+                return Err(());
+            }
+            Ok(value.replace(old.as_str(), new))
+        }
+        ("title", [value]) => {
+            let mut out = String::with_capacity(value.len().min(MAX_TEMPLATE_OUTPUT_BYTES));
+            for (index, word) in value.split(' ').enumerate() {
+                if index > 0 {
+                    push_bounded(&mut out, " ")?;
                 }
-            })
-            .collect::<Vec<_>>()
-            .join(" ")),
+                let mut characters = word.chars();
+                if let Some(first) = characters.next() {
+                    for upper in first.to_uppercase() {
+                        if out.len() + upper.len_utf8() > MAX_TEMPLATE_OUTPUT_BYTES {
+                            return Err(());
+                        }
+                        out.push(upper);
+                    }
+                    push_bounded(&mut out, characters.as_str())?;
+                }
+            }
+            Ok(out)
+        }
         ("lower" | "toLower", [value]) => Ok(value.to_lowercase()),
         ("upper" | "toUpper", [value]) => Ok(value.to_uppercase()),
         ("trim", [value]) => Ok(value.trim().to_owned()),
         _ => Err(()),
+    }?;
+    if result.len() > MAX_TEMPLATE_OUTPUT_BYTES {
+        return Err(());
     }
+    Ok(result)
 }
 
 /// Render a template string, rejecting unsupported actions.
 pub(crate) fn render(input: &str, context: &Context<'_>) -> Result<String, ()> {
+    if input.len() > MAX_TEMPLATE_BYTES {
+        return Err(());
+    }
     let mut output = String::new();
     let mut rest = input;
     while let Some(start) = rest.find("{{") {
-        output.push_str(&rest[..start]);
+        push_bounded(&mut output, &rest[..start])?;
         let after = &rest[start + 2..];
         let Some(end) = after.find("}}") else {
             return Err(());
         };
         let action = &after[..end];
         let tokens = tokenize(action)?;
+        let pipe_count = tokens.iter().filter(|token| **token == Token::Pipe).count();
+        if pipe_count >= MAX_TEMPLATE_PIPES {
+            return Err(());
+        }
         let mut commands = tokens.split(|token| token == &Token::Pipe);
         let first = commands.next().ok_or(())?;
         let mut value = command(first, None, context)?;
         for next in commands {
             value = command(next, Some(&value), context)?;
         }
-        output.push_str(&value);
+        push_bounded(&mut output, &value)?;
         rest = &after[end + 2..];
     }
     if rest.contains("}}") {
         return Err(());
     }
-    output.push_str(rest);
+    push_bounded(&mut output, rest)?;
     Ok(output)
 }
 
@@ -275,5 +342,19 @@ mod tests {
         ] {
             assert!(render(template, &context).is_err(), "{template}");
         }
+    }
+
+    #[test]
+    fn rejects_template_amplification_and_oversized_inputs() {
+        let context = Context {
+            version: &"a".repeat(200),
+            ..context()
+        };
+        let huge_replace = format!(r#"{{{{replace "a" "{}" .Version}}}}"#, "b".repeat(200));
+        assert_eq!(render(&huge_replace, &context), Err(()));
+        let oversized = "x".repeat(20_000);
+        assert_eq!(render(&oversized, &context), Err(()));
+        let too_many_pipes = format!("{{{{.Version{}}}}}", " | lower".repeat(40));
+        assert_eq!(render(&too_many_pipes, &context), Err(()));
     }
 }

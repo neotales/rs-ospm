@@ -4,12 +4,12 @@ use std::error::Error;
 use std::ffi::OsStr;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::process::{ExitStatus, Stdio};
+use std::process::ExitStatus;
 
 use neotales_exec::{Command, Output};
 use neotales_ospm_core::{Package, PackageName};
 
-use crate::exec_err_to_io;
+use crate::{bound_capture, bound_status, sanitize_stderr, validate_cli_flags_os};
 
 /// Validated JBang catalog alias, script reference, or Maven GAV coordinate.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -22,12 +22,25 @@ impl JbangAppRef {
         if value.is_empty()
             || value.len() > 256
             || value.starts_with('-')
+            || value.starts_with("\\\\")
+            || value.starts_with("//")
             || value.contains("..")
             || value
                 .chars()
-                .any(|c| c.is_whitespace() || c.is_control() || "&|^%<>\"`;$".contains(c))
+                .any(|c| c.is_whitespace() || c.is_control() || "&|^%<>\"`;$!".contains(c))
         {
             return Err(InvalidJbangAppRef);
+        }
+        if let Some(scheme_pos) = value.find("://") {
+            let scheme = &value[..scheme_pos];
+            if !scheme.eq_ignore_ascii_case("https") {
+                return Err(InvalidJbangAppRef);
+            }
+            let rest = &value[scheme_pos + 3..];
+            let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+            if authority.is_empty() || authority.contains('@') {
+                return Err(InvalidJbangAppRef);
+            }
         }
         Ok(Self(value))
     }
@@ -152,6 +165,13 @@ impl Jbang {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
+        let flags: Vec<std::ffi::OsString> = flags
+            .into_iter()
+            .map(|s| s.as_ref().to_os_string())
+            .collect();
+        validate_cli_flags_os(&flags).map_err(|msg| {
+            JbangError::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, msg))
+        })?;
         let mut cmd = self.command().args(["app", "install"]);
         if self.force {
             cmd = cmd.arg("--force");
@@ -159,16 +179,8 @@ impl Jbang {
         if let Some(name) = command_name {
             cmd = cmd.args(["--name", name.as_str()]);
         }
-        cmd = cmd
-            .args(flags)
-            .arg(app_ref.as_str())
-            .stdin(Stdio::inherit())
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::piped());
-        check(
-            cmd.exec()
-                .map_err(|err| JbangError::Io(exec_err_to_io(err)))?,
-        )
+        cmd = cmd.args(&flags).arg(app_ref.as_str());
+        check(bound_status(cmd).map_err(JbangError::Io)?)
     }
 
     /// Uninstalls a named JBang app (`jbang app uninstall <name>`).
@@ -182,28 +194,27 @@ impl Jbang {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
-        let output = self
-            .command()
-            .args(["app", "uninstall"])
-            .args(flags)
-            .arg(name.as_str())
-            .stdin(Stdio::inherit())
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::piped())
-            .exec()
-            .map_err(|err| JbangError::Io(exec_err_to_io(err)))?;
+        let flags: Vec<std::ffi::OsString> = flags
+            .into_iter()
+            .map(|s| s.as_ref().to_os_string())
+            .collect();
+        validate_cli_flags_os(&flags).map_err(|msg| {
+            JbangError::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, msg))
+        })?;
+        let output = bound_status(
+            self.command()
+                .args(["app", "uninstall"])
+                .args(&flags)
+                .arg(name.as_str()),
+        )
+        .map_err(JbangError::Io)?;
         check(output)
     }
 
     /// Lists installed JBang apps (`jbang app list`).
     pub fn list(&self) -> Result<Vec<Package>, JbangError> {
-        let output = self
-            .command()
-            .args(["app", "list"])
-            .env("LC_ALL", "C")
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|err| JbangError::Io(exec_err_to_io(err)))?;
+        let output = bound_capture(self.command().args(["app", "list"]).env("LC_ALL", "C"))
+            .map_err(JbangError::Io)?;
         let stdout = check_capture(output)?;
         Ok(parse_app_list(&stdout))
     }
@@ -252,7 +263,7 @@ fn check(output: Output) -> Result<(), JbangError> {
     } else {
         Err(JbangError::CommandFailed {
             status: output.status,
-            stderr: output.stderr,
+            stderr: sanitize_stderr(&output.stderr),
         })
     }
 }
@@ -261,7 +272,7 @@ fn check_capture(output: Output) -> Result<String, JbangError> {
     if !output.status.success() {
         return Err(JbangError::CommandFailed {
             status: output.status,
-            stderr: output.stderr,
+            stderr: sanitize_stderr(&output.stderr),
         });
     }
     String::from_utf8(output.stdout).map_err(|_| JbangError::InvalidOutput)

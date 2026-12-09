@@ -11,7 +11,7 @@ use neotales_ospm_core::{
     Update, UpdateSources,
 };
 
-use crate::exec_err_to_io;
+use crate::{bound_capture, bound_status, exec_err_to_io, validate_cli_flags};
 
 /// WinGet installation scope.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -145,11 +145,8 @@ impl Winget {
     }
 
     fn text_output(&self, args: &[&str], flags: &[String]) -> Result<String, WingetError> {
-        let output = self
-            .command()
-            .args(args)
-            .args(flags)
-            .stdin(Stdio::null())
+        validate_flags(flags)?;
+        let output = bound_capture(self.command().args(args).args(flags).stdin(Stdio::null()))
             .output()
             .map_err(|err| WingetError::Io(exec_err_to_io(err)))?;
         check_capture(output)
@@ -165,6 +162,7 @@ impl Install for Winget {
         options: &ActionOptions,
     ) -> Result<(), Self::Error> {
         reject_action_extra(options)?;
+        validate_flags(&options.flags)?;
         let mut cmd = self
             .command()
             .args(["install", "--exact", "--id", package.as_str()]);
@@ -181,11 +179,12 @@ impl Install for Winget {
             validate_version(version)?;
             cmd = cmd.args(["--version", version]);
         }
-        cmd = cmd
-            .args(&options.flags)
-            .stdin(Stdio::inherit())
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::piped());
+        cmd = bound_status(
+            cmd.args(&options.flags)
+                .stdin(Stdio::inherit())
+                .stdout(Stdio::inherit())
+                .stderr(Stdio::piped()),
+        );
         check(
             cmd.exec()
                 .map_err(|err| WingetError::Io(exec_err_to_io(err)))?,
@@ -202,17 +201,23 @@ impl Remove for Winget {
         options: &ActionOptions,
     ) -> Result<(), Self::Error> {
         reject_action_extra(options)?;
+        validate_flags(&options.flags)?;
         let mut cmd = self
             .command()
             .args(["uninstall", "--exact", "--id", package.as_str()]);
         if self.disable_interactivity {
             cmd = cmd.arg("--disable-interactivity");
         }
-        cmd = cmd
-            .args(&options.flags)
-            .stdin(Stdio::inherit())
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::piped());
+        if let Some(version) = &options.version {
+            validate_version(version)?;
+            cmd = cmd.args(["--version", version]);
+        }
+        cmd = bound_status(
+            cmd.args(&options.flags)
+                .stdin(Stdio::inherit())
+                .stdout(Stdio::inherit())
+                .stderr(Stdio::piped()),
+        );
         check(
             cmd.exec()
                 .map_err(|err| WingetError::Io(exec_err_to_io(err)))?,
@@ -229,6 +234,7 @@ impl Update for Winget {
         options: &ActionOptions,
     ) -> Result<(), Self::Error> {
         reject_action_extra(options)?;
+        validate_flags(&options.flags)?;
         let mut cmd = self
             .command()
             .args(["upgrade", "--exact", "--id", package.as_str()]);
@@ -238,11 +244,16 @@ impl Update for Winget {
         if self.disable_interactivity {
             cmd = cmd.arg("--disable-interactivity");
         }
-        cmd = cmd
-            .args(&options.flags)
-            .stdin(Stdio::inherit())
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::piped());
+        if let Some(version) = &options.version {
+            validate_version(version)?;
+            cmd = cmd.args(["--version", version]);
+        }
+        cmd = bound_status(
+            cmd.args(&options.flags)
+                .stdin(Stdio::inherit())
+                .stdout(Stdio::inherit())
+                .stderr(Stdio::piped()),
+        );
         check(
             cmd.exec()
                 .map_err(|err| WingetError::Io(exec_err_to_io(err)))?,
@@ -255,15 +266,20 @@ impl UpdateSources for Winget {
 
     fn update_sources_with_options(&self, options: &ActionOptions) -> Result<(), Self::Error> {
         reject_action_extra(options)?;
-        let output = self
-            .command()
-            .args(["source", "update"])
-            .args(&options.flags)
-            .stdin(Stdio::inherit())
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::piped())
-            .exec()
-            .map_err(|err| WingetError::Io(exec_err_to_io(err)))?;
+        validate_flags(&options.flags)?;
+        if options.version.is_some() {
+            return Err(WingetError::UnsupportedOption("version".to_owned()));
+        }
+        let output = bound_status(
+            self.command()
+                .args(["source", "update"])
+                .args(&options.flags)
+                .stdin(Stdio::inherit())
+                .stdout(Stdio::inherit())
+                .stderr(Stdio::piped()),
+        )
+        .exec()
+        .map_err(|err| WingetError::Io(exec_err_to_io(err)))?;
         check(output)
     }
 }
@@ -274,6 +290,9 @@ impl List for Winget {
     fn list(&self, query: &str, options: &QueryOptions) -> Result<Vec<Package>, Self::Error> {
         reject_extra(options)?;
         validate_query(query, true)?;
+        if let Some(ver) = &options.version {
+            validate_version(ver)?;
+        }
         let mut args = vec!["list"];
         if self.accept_agreements {
             args.push("--accept-source-agreements");
@@ -300,7 +319,14 @@ impl IsInstalled for Winget {
             args.push("--accept-source-agreements");
         }
         let stdout = self.text_output(&args, &[])?;
-        Ok(stdout.lines().any(|line| line.contains(package.as_str())))
+        let pkgs = parse_whitespace_table(&stdout, "", None);
+        Ok(pkgs.iter().any(|pkg| {
+            pkg.name.eq_ignore_ascii_case(package.as_str())
+                || pkg
+                    .metadata
+                    .get("id")
+                    .is_some_and(|id| id.eq_ignore_ascii_case(package.as_str()))
+        }))
     }
 }
 
@@ -310,6 +336,9 @@ impl Search for Winget {
     fn search(&self, query: &str, options: &QueryOptions) -> Result<Vec<Package>, Self::Error> {
         reject_extra(options)?;
         validate_query(query, false)?;
+        if let Some(ver) = &options.version {
+            validate_version(ver)?;
+        }
         let mut args = vec!["search", query];
         if self.accept_agreements {
             args.push("--accept-source-agreements");
@@ -321,6 +350,13 @@ impl Search for Winget {
             options.version.as_deref(),
         ))
     }
+}
+
+fn validate_flags(flags: &[String]) -> Result<(), WingetError> {
+    if !validate_cli_flags(flags, false) {
+        return Err(WingetError::InvalidQuery);
+    }
+    Ok(())
 }
 
 fn reject_extra(options: &QueryOptions) -> Result<(), WingetError> {
@@ -339,6 +375,7 @@ fn reject_action_extra(options: &ActionOptions) -> Result<(), WingetError> {
 
 fn validate_version(version: &str) -> Result<(), WingetError> {
     if version.trim().is_empty()
+        || version.len() > 128
         || version.starts_with('-')
         || version.chars().any(|c| c.is_whitespace() || c.is_control())
     {
@@ -359,41 +396,107 @@ fn validate_query(query: &str, allow_empty: bool) -> Result<(), WingetError> {
         || query.starts_with('-')
         || query
             .chars()
-            .any(|c| c == '\0' || c.is_control() || "&|^%<>\"`;$".contains(c))
+            .any(|c| c == '\0' || c.is_control() || "&|^%<>\"`;$!".contains(c))
     {
         return Err(WingetError::InvalidQuery);
     }
     Ok(())
 }
 
+fn split_multi_space_cols(line: &str) -> Vec<&str> {
+    let mut cols = Vec::new();
+    let mut start: Option<usize> = None;
+    let mut spaces = 0usize;
+    let mut last_non_space_end = 0usize;
+    for (idx, ch) in line.char_indices() {
+        if ch == ' ' {
+            if start.is_some() {
+                spaces += 1;
+                if spaces == 2
+                    && let Some(s) = start.take()
+                {
+                    cols.push(line[s..last_non_space_end].trim_end());
+                }
+            }
+        } else {
+            if start.is_none() {
+                start = Some(idx);
+            }
+            spaces = 0;
+            last_non_space_end = idx + ch.len_utf8();
+        }
+    }
+    if let Some(s) = start {
+        cols.push(line[s..last_non_space_end].trim_end());
+    }
+    cols
+}
+
 fn parse_whitespace_table(stdout: &str, query: &str, wanted_ver: Option<&str>) -> Vec<Package> {
     let q_lower = query.trim().to_ascii_lowercase();
     let mut pkgs = Vec::new();
+    let mut has_id_col = false;
+    let mut in_table = false;
     for line in stdout.lines() {
         let trimmed = line.trim();
-        if trimmed.is_empty()
-            || trimmed.starts_with("Name ")
-            || trimmed
-                .chars()
-                .all(|c| c == '-' || c == '=' || c.is_whitespace())
-        {
+        if trimmed.is_empty() {
             continue;
         }
-        let mut cols = trimmed.split_whitespace();
-        let Some(name) = cols.next() else {
+        if trimmed
+            .chars()
+            .all(|c| c == '-' || c == '=' || c.is_whitespace())
+        {
+            in_table = true;
             continue;
+        }
+        if trimmed.starts_with("Name ") || trimmed.starts_with("Name\t") {
+            let headers: Vec<&str> = trimmed.split_whitespace().collect();
+            has_id_col = headers.contains(&"Id");
+            in_table = false;
+            continue;
+        }
+        if !in_table {
+            continue;
+        }
+        let cols = split_multi_space_cols(trimmed);
+        let (primary_name, display, id, version) = if has_id_col && cols.len() >= 3 {
+            (cols[1], Some(cols[0]), Some(cols[1]), cols[2].to_owned())
+        } else if cols.len() >= 2 {
+            (cols[0], Some(cols[0]), None, cols[1].to_owned())
+        } else {
+            let mut ws = trimmed.split_whitespace();
+            let Some(name) = ws.next() else {
+                continue;
+            };
+            let ver = ws.next().unwrap_or("").to_owned();
+            (name, Some(name), None, ver)
         };
-        let version = cols.next().unwrap_or("").to_owned();
-        if !q_lower.is_empty() && !name.to_ascii_lowercase().contains(&q_lower) {
+        if primary_name.is_empty() {
             continue;
+        }
+        if !q_lower.is_empty() {
+            let matches_name = primary_name.to_ascii_lowercase().contains(&q_lower)
+                || display.is_some_and(|d| d.to_ascii_lowercase().contains(&q_lower));
+            if !matches_name {
+                continue;
+            }
         }
         if wanted_ver.is_some_and(|w| w != version) {
             continue;
         }
+        let mut metadata = BTreeMap::new();
+        if let Some(id_val) = id {
+            metadata.insert("id".to_owned(), id_val.to_owned());
+        }
+        if let Some(disp) = display
+            && disp != primary_name
+        {
+            metadata.insert("display_name".to_owned(), disp.to_owned());
+        }
         pkgs.push(Package {
-            name: name.to_owned(),
+            name: primary_name.to_owned(),
             version,
-            metadata: BTreeMap::new(),
+            metadata,
         });
     }
     pkgs

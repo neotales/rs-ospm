@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::process::{ExitStatus, Stdio};
+use std::process::ExitStatus;
 
 use neotales_exec::{Command, Output};
 use neotales_ospm_core::{
@@ -14,7 +14,9 @@ use neotales_ospm_core::{
     Update,
 };
 
-use crate::exec_err_to_io;
+use crate::{
+    bound_capture, bound_status, sanitize_stderr, validate_cli_flags_str, windows_argument_is_safe,
+};
 
 /// Scope where `dotnet tool` installs, updates, lists, and uninstalls tools.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -167,25 +169,30 @@ impl DotnetTool {
         if let Some(key) = options.extra.keys().next() {
             return Err(DotnetError::UnsupportedOption(key.clone()));
         }
+        if let DotnetToolScope::ToolPath(dir) = &self.scope
+            && dir.as_os_str().is_empty()
+        {
+            return Err(DotnetError::InvalidOption {
+                key: "tool_path".into(),
+                expected: "a non-empty path",
+            });
+        }
+        validate_cli_flags_str(&options.flags).map_err(|expected| DotnetError::InvalidOption {
+            key: "flags".into(),
+            expected,
+        })?;
         let mut cmd = self
             .scope
             .with_args(self.command().args(["tool", subcommand]));
-        if subcommand == "install"
-            && let Some(version) = &options.version
-        {
+        if let Some(version) = &options.version {
+            if subcommand != "install" {
+                return Err(DotnetError::UnsupportedOption("version".into()));
+            }
             validate_version(version)?;
             cmd = cmd.args(["--version", version]);
         }
-        cmd = cmd
-            .args(&options.flags)
-            .arg(package.as_str())
-            .stdin(Stdio::inherit())
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::piped());
-        check(
-            cmd.exec()
-                .map_err(|err| DotnetError::Io(exec_err_to_io(err)))?,
-        )
+        cmd = cmd.args(&options.flags).arg(package.as_str());
+        check(bound_status(cmd).map_err(DotnetError::Io)?)
     }
 }
 
@@ -232,17 +239,26 @@ impl List for DotnetTool {
         if let Some(key) = options.extra.keys().next() {
             return Err(DotnetError::UnsupportedOption(key.clone()));
         }
+        if let DotnetToolScope::ToolPath(dir) = &self.scope
+            && dir.as_os_str().is_empty()
+        {
+            return Err(DotnetError::InvalidOption {
+                key: "tool_path".into(),
+                expected: "a non-empty path",
+            });
+        }
         validate_query(query, true)?;
+        validate_cli_flags_str(&options.flags).map_err(|expected| DotnetError::InvalidOption {
+            key: "flags".into(),
+            expected,
+        })?;
         let cmd = self
             .scope
             .with_args(self.command().args(["tool", "list"]))
             .args(&options.flags)
             .env("DOTNET_NOLOGO", "1")
-            .env("LC_ALL", "C")
-            .stdin(Stdio::null());
-        let output = cmd
-            .output()
-            .map_err(|err| DotnetError::Io(exec_err_to_io(err)))?;
+            .env("LC_ALL", "C");
+        let output = bound_capture(cmd).map_err(DotnetError::Io)?;
         let stdout = check_capture(output)?;
         Ok(parse_dotnet_table(
             &stdout,
@@ -272,17 +288,20 @@ impl Search for DotnetTool {
     fn search(&self, query: &str, options: &QueryOptions) -> Result<Vec<Package>, Self::Error> {
         let take = search_take(options)?;
         validate_query(query, false)?;
+        validate_cli_flags_str(&options.flags).map_err(|expected| DotnetError::InvalidOption {
+            key: "flags".into(),
+            expected,
+        })?;
         let mut cmd = self.command().args(["tool", "search", query]);
         if let Some(limit) = take {
             cmd = cmd.args(["--take", &limit.to_string()]);
         }
-        let output = cmd
-            .args(&options.flags)
-            .env("DOTNET_NOLOGO", "1")
-            .env("LC_ALL", "C")
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|err| DotnetError::Io(exec_err_to_io(err)))?;
+        let output = bound_capture(
+            cmd.args(&options.flags)
+                .env("DOTNET_NOLOGO", "1")
+                .env("LC_ALL", "C"),
+        )
+        .map_err(DotnetError::Io)?;
         let stdout = check_capture(output)?;
         Ok(parse_dotnet_table(
             &stdout,
@@ -316,9 +335,10 @@ fn validate_query(query: &str, allow_empty: bool) -> Result<(), DotnetError> {
     }
     if query.len() > 256
         || query.starts_with('-')
+        || !windows_argument_is_safe(query)
         || query
             .chars()
-            .any(|c| c == '\0' || c.is_control() || "&|^%<>\"`;$".contains(c))
+            .any(|c| c == '\0' || c.is_control() || "&|^%<>\"`;$!".contains(c))
     {
         return Err(DotnetError::InvalidQuery);
     }
@@ -413,7 +433,7 @@ fn check(output: Output) -> Result<(), DotnetError> {
     } else {
         Err(DotnetError::CommandFailed {
             status: output.status,
-            stderr: output.stderr,
+            stderr: sanitize_stderr(&output.stderr),
         })
     }
 }
@@ -422,7 +442,7 @@ fn check_capture(output: Output) -> Result<String, DotnetError> {
     if !output.status.success() {
         return Err(DotnetError::CommandFailed {
             status: output.status,
-            stderr: output.stderr,
+            stderr: sanitize_stderr(&output.stderr),
         });
     }
     String::from_utf8(output.stdout).map_err(|_| DotnetError::InvalidOutput)

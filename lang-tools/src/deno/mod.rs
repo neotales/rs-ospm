@@ -23,7 +23,7 @@ pub use spec::{
     InvalidPackageName, InvalidScript, PackageName, Registry, RegistryPackage, ScriptSource,
 };
 
-use crate::exec_err_to_io;
+use crate::{CLI_TIMEOUT, exec_err_to_io, sanitize_stderr, validate_cli_flags_os};
 
 const MAX_STREAM_BYTES: usize = 16 * 1024 * 1024;
 
@@ -127,7 +127,11 @@ impl Deno {
     pub fn project_command(&self) -> Command {
         let mut command = self.command();
         if let Some(directory) = &self.project_directory {
-            command = command.current_dir(directory);
+            let effective = match &self.working_directory {
+                Some(base) if directory.is_relative() => base.join(directory),
+                _ => directory.clone(),
+            };
+            command = command.current_dir(effective);
         }
         command
     }
@@ -152,6 +156,12 @@ impl Deno {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
+        let flags: Vec<std::ffi::OsString> = flags
+            .into_iter()
+            .map(|s| s.as_ref().to_os_string())
+            .collect();
+        validate_cli_flags_os(&flags)
+            .map_err(|msg| DenoError::Io(io::Error::new(io::ErrorKind::InvalidInput, msg)))?;
         let command = self.command().args(["install", "--global"]);
         let mut command = self.with_install_root_arg(command)?;
         command = command.arg("--name").arg(tool.name().as_str());
@@ -161,7 +171,7 @@ impl Deno {
         if self.allow_all {
             command = command.arg("--allow-all");
         }
-        Ok(command.args(flags).arg(tool.argument()))
+        Ok(command.args(&flags).arg(tool.argument()))
     }
 
     /// Creates the `deno uninstall --global` command for an executable name.
@@ -178,8 +188,14 @@ impl Deno {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
+        let flags: Vec<std::ffi::OsString> = flags
+            .into_iter()
+            .map(|s| s.as_ref().to_os_string())
+            .collect();
+        validate_cli_flags_os(&flags)
+            .map_err(|msg| DenoError::Io(io::Error::new(io::ErrorKind::InvalidInput, msg)))?;
         let command = self.with_install_root_arg(self.command().args(["uninstall", "--global"]))?;
-        Ok(command.args(flags).arg(name.as_str()))
+        Ok(command.args(&flags).arg(name.as_str()))
     }
 
     /// Creates the `deno add` command for a project dependency.
@@ -264,8 +280,8 @@ impl Deno {
             }
             Err(error) => return Err(DenoError::Io(error)),
         }
-        match fs::symlink_metadata(launcher_path(&bin, name)) {
-            Ok(_) => Ok(true),
+        match fs::metadata(launcher_path(&bin, name)) {
+            Ok(metadata) => Ok(metadata.is_file()),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
             Err(error) => Err(DenoError::Io(error)),
         }
@@ -387,7 +403,13 @@ impl Deno {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
-        run_status(self.add_command_with_flags(package, section, flags))
+        let flags: Vec<std::ffi::OsString> = flags
+            .into_iter()
+            .map(|s| s.as_ref().to_os_string())
+            .collect();
+        validate_cli_flags_os(&flags)
+            .map_err(|msg| DenoError::Io(io::Error::new(io::ErrorKind::InvalidInput, msg)))?;
+        run_status(self.add_command_with_flags(package, section, &flags))
     }
 
     /// Removes a project dependency.
@@ -405,7 +427,13 @@ impl Deno {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
-        run_status(self.remove_command_with_flags(name, flags))
+        let flags: Vec<std::ffi::OsString> = flags
+            .into_iter()
+            .map(|s| s.as_ref().to_os_string())
+            .collect();
+        validate_cli_flags_os(&flags)
+            .map_err(|msg| DenoError::Io(io::Error::new(io::ErrorKind::InvalidInput, msg)))?;
+        run_status(self.remove_command_with_flags(name, &flags))
     }
 
     /// Installs the configured project's dependencies.
@@ -419,7 +447,13 @@ impl Deno {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
-        run_status(self.install_project_command().args(flags))
+        let flags: Vec<std::ffi::OsString> = flags
+            .into_iter()
+            .map(|s| s.as_ref().to_os_string())
+            .collect();
+        validate_cli_flags_os(&flags)
+            .map_err(|msg| DenoError::Io(io::Error::new(io::ErrorKind::InvalidInput, msg)))?;
+        run_status(self.install_project_command().args(&flags))
     }
 
     fn with_install_root_arg(&self, command: Command) -> Result<Command, DenoError> {
@@ -476,7 +510,7 @@ fn run_status(command: Command) -> Result<(), DenoError> {
         Err(DenoError::Exit {
             status: output.status,
             stdout: output.stdout,
-            stderr: output.stderr,
+            stderr: sanitize_stderr(&output.stderr),
         })
     }
 }
@@ -486,6 +520,7 @@ fn run_captured(command: Command) -> Result<Output, DenoError> {
         .stdin(Stdio::null())
         .max_output_bytes(MAX_STREAM_BYTES)
         .fail_on_output_limit(true)
+        .timeout(CLI_TIMEOUT)
         .output()
         .map_err(|error| match error {
             neotales_exec::Error::OutputTooLarge { stream, limit, .. } => {

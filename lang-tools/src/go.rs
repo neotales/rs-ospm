@@ -17,7 +17,7 @@ use std::process::ExitStatus;
 
 use neotales_exec::Command;
 
-use crate::exec_err_to_io;
+use crate::{bound_capture, sanitize_stderr, validate_cli_flags_os};
 
 /// A Go toolchain invoked as an external process.
 ///
@@ -88,19 +88,26 @@ impl Go {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
-        let output = self
-            .command()
-            .arg("install")
-            .args(flags)
-            .arg(command.argument())
-            .output()
-            .map_err(|err| GoError::Io(exec_err_to_io(err)))?;
+        let flags: Vec<std::ffi::OsString> = flags
+            .into_iter()
+            .map(|s| s.as_ref().to_os_string())
+            .collect();
+        validate_cli_flags_os(&flags).map_err(|msg| {
+            GoError::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, msg))
+        })?;
+        let output = bound_capture(
+            self.command()
+                .arg("install")
+                .args(&flags)
+                .arg(command.argument()),
+        )
+        .map_err(GoError::Io)?;
         if output.status.success() {
             Ok(())
         } else {
             Err(GoError::Exit {
                 status: output.status,
-                stderr: output.stderr,
+                stderr: sanitize_stderr(&output.stderr),
             })
         }
     }

@@ -11,7 +11,7 @@ use std::process::{ExitStatus, Stdio};
 use neotales_exec::{Command, Output};
 use neotales_ospm_core::Package;
 
-use crate::exec_err_to_io;
+use crate::{bound_capture, bound_status, exec_err_to_io};
 
 const DEFAULT_PORTS_DIR: &str = "/usr/ports";
 
@@ -183,18 +183,36 @@ impl FreeBsdPorts {
         Command::new(&self.make_executable)
     }
 
+    fn port_dir(&self, origin: &PortOrigin) -> Result<PathBuf, PortsError> {
+        let ports_str = self.ports_dir.to_str().ok_or(PortsError::InvalidQuery)?;
+        if ports_str.chars().any(|c| c == '\0' || c.is_control()) {
+            return Err(PortsError::InvalidQuery);
+        }
+        let port_path = self.ports_dir.join(origin.category()).join(origin.port());
+        if self.ports_dir.exists() && port_path.exists() {
+            let canon_root = std::fs::canonicalize(&self.ports_dir).map_err(PortsError::Io)?;
+            let canon_port = std::fs::canonicalize(&port_path).map_err(PortsError::Io)?;
+            if !canon_port.starts_with(&canon_root) {
+                return Err(PortsError::InvalidQuery);
+            }
+            return Ok(canon_port);
+        }
+        Ok(port_path)
+    }
+
     /// Builds, installs, and cleans `origin` (`make -C <ports_dir>/<cat>/<port> [BATCH=yes] install clean`).
     pub fn install(&self, origin: &PortOrigin) -> Result<(), PortsError> {
-        let port_path = self.ports_dir.join(origin.category()).join(origin.port());
+        let port_path = self.port_dir(origin)?;
         let mut cmd = self.command().arg("-C").arg(port_path);
         if self.batch {
             cmd = cmd.arg("BATCH=yes");
         }
-        cmd = cmd
-            .args(["install", "clean"])
-            .stdin(Stdio::inherit())
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::piped());
+        cmd = bound_status(
+            cmd.args(["install", "clean"])
+                .stdin(Stdio::inherit())
+                .stdout(Stdio::inherit())
+                .stderr(Stdio::piped()),
+        );
         check(
             cmd.exec()
                 .map_err(|err| PortsError::Io(exec_err_to_io(err)))?,
@@ -203,35 +221,52 @@ impl FreeBsdPorts {
 
     /// Deinstalls `origin` (`make -C <ports_dir>/<cat>/<port> deinstall`).
     pub fn deinstall(&self, origin: &PortOrigin) -> Result<(), PortsError> {
-        let port_path = self.ports_dir.join(origin.category()).join(origin.port());
-        let output = self
-            .command()
-            .arg("-C")
-            .arg(port_path)
-            .arg("deinstall")
-            .stdin(Stdio::inherit())
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::piped())
-            .exec()
-            .map_err(|err| PortsError::Io(exec_err_to_io(err)))?;
+        let port_path = self.port_dir(origin)?;
+        let output = bound_status(
+            self.command()
+                .arg("-C")
+                .arg(port_path)
+                .arg("deinstall")
+                .stdin(Stdio::inherit())
+                .stdout(Stdio::inherit())
+                .stderr(Stdio::piped()),
+        )
+        .exec()
+        .map_err(|err| PortsError::Io(exec_err_to_io(err)))?;
         check(output)
     }
 
     /// Lists installed packages alongside their FreeBSD port origin (`pkg info -ao`).
     pub fn list_installed(&self) -> Result<Vec<Package>, PortsError> {
-        let output = Command::new(&self.pkg_executable)
-            .args(["info", "-ao"])
-            .env("LC_ALL", "C")
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|err| PortsError::Io(exec_err_to_io(err)))?;
+        let output = bound_capture(
+            Command::new(&self.pkg_executable)
+                .args(["info", "-ao"])
+                .env("LC_ALL", "C")
+                .stdin(Stdio::null()),
+        )
+        .output()
+        .map_err(|err| PortsError::Io(exec_err_to_io(err)))?;
         let stdout = check_capture(output)?;
         Ok(parse_pkg_info_ao(&stdout))
     }
 
     /// Returns true if a package installed on this system matches `origin`.
     pub fn is_installed(&self, origin: &PortOrigin) -> Result<bool, PortsError> {
-        Ok(self.list_installed()?.iter().any(|p| {
+        let output = bound_capture(
+            Command::new(&self.pkg_executable)
+                .args(["info", "-ao", origin.as_str()])
+                .env("LC_ALL", "C")
+                .stdin(Stdio::null()),
+        )
+        .output()
+        .map_err(|err| PortsError::Io(exec_err_to_io(err)))?;
+        if output.status.code() == Some(70)
+            || (!output.status.success() && output.stdout.is_empty() && output.stderr.is_empty())
+        {
+            return Ok(false);
+        }
+        let stdout = check_capture(output)?;
+        Ok(parse_pkg_info_ao(&stdout).iter().any(|p| {
             p.metadata
                 .get("origin")
                 .is_some_and(|o| o == origin.as_str())
@@ -241,16 +276,21 @@ impl FreeBsdPorts {
     /// Searches the local ports index via `make -C <ports_dir> quicksearch key=<query>`.
     pub fn search(&self, query: &str) -> Result<Vec<Package>, PortsError> {
         validate_query(query)?;
-        let output = self
-            .command()
-            .arg("-C")
-            .arg(&self.ports_dir)
-            .arg("quicksearch")
-            .arg(format!("key={query}"))
-            .env("LC_ALL", "C")
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|err| PortsError::Io(exec_err_to_io(err)))?;
+        let ports_str = self.ports_dir.to_str().ok_or(PortsError::InvalidQuery)?;
+        if ports_str.chars().any(|c| c == '\0' || c.is_control()) {
+            return Err(PortsError::InvalidQuery);
+        }
+        let output = bound_capture(
+            self.command()
+                .arg("-C")
+                .arg(&self.ports_dir)
+                .arg("quicksearch")
+                .arg(format!("key={query}"))
+                .env("LC_ALL", "C")
+                .stdin(Stdio::null()),
+        )
+        .output()
+        .map_err(|err| PortsError::Io(exec_err_to_io(err)))?;
         let stdout = check_capture(output)?;
         Ok(parse_quicksearch(&stdout))
     }

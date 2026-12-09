@@ -289,3 +289,54 @@ fn executes_mock_installer_binary_and_interprets_reboot_exit_code() {
     assert_eq!(outcome.exit_outcome, ExitOutcome::RebootRequired);
     assert!(outcome.mode_portable);
 }
+
+#[test]
+fn powershell_plan_avoids_interpolation_and_portable_rejects_reserved_and_case_collisions() {
+    let dir = tempfile::tempdir().unwrap();
+    let tricky_path = dir.path().join("app'; Calc #.msix");
+    let plan = plan_install(&tricky_path, &InstallRequest::new(InstallerKind::Msix))
+        .unwrap()
+        .unwrap();
+    assert!(!plan.args[3].contains("Calc"));
+    assert!(plan.args[3].contains("FromBase64String"));
+
+    let installer = WinInstaller::offline();
+    let reserved = dir.path().join("reserved.msix");
+    {
+        let f = fs::File::create(&reserved).unwrap();
+        let mut zw = ZipWriter::new(f);
+        zw.start_file("CON.txt", SimpleFileOptions::default())
+            .unwrap();
+        zw.write_all(b"bad").unwrap();
+        zw.finish().unwrap();
+    }
+    let reserved_sha = sha256_hex(&fs::read(&reserved).unwrap());
+    let req = InstallRequest::new(InstallerKind::Msix).with_mode(InstallMode::Portable(
+        PortableConfig::new(dir.path().join("r")),
+    ));
+    assert!(matches!(
+        installer.install_local(&reserved, &reserved_sha, &req),
+        Err(Error::Zip(_))
+    ));
+
+    let dup = dir.path().join("dup.msix");
+    {
+        let f = fs::File::create(&dup).unwrap();
+        let mut zw = ZipWriter::new(f);
+        zw.start_file("bin/Tool.exe", SimpleFileOptions::default())
+            .unwrap();
+        zw.write_all(b"1").unwrap();
+        zw.start_file("bin/tool.exe", SimpleFileOptions::default())
+            .unwrap();
+        zw.write_all(b"2").unwrap();
+        zw.finish().unwrap();
+    }
+    let dup_sha = sha256_hex(&fs::read(&dup).unwrap());
+    let req_dup = InstallRequest::new(InstallerKind::Msix).with_mode(InstallMode::Portable(
+        PortableConfig::new(dir.path().join("d")),
+    ));
+    assert!(matches!(
+        installer.install_local(&dup, &dup_sha, &req_dup),
+        Err(Error::Zip(_))
+    ));
+}

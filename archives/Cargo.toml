@@ -8,7 +8,8 @@ license = "MIT"
 authors = ["x0craft"]
 repository = "https://github.com/neotales/rs-ospm"
 readme = "README.md"
-categories = ["os"]
+keywords = ["archive", "github", "gitlab", "aqua", "installer"]
+categories = ["os", "compression"]
 
 [features]
 default = []

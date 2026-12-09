@@ -3,14 +3,16 @@ use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::process::{ExitStatus, Stdio};
+use std::process::ExitStatus;
 
 use neotales_exec::{Command, Output};
 use neotales_ospm_core::{
     ActionOptions, Install, IsInstalled, List, Package, PackageName, QueryOptions, Remove,
 };
 
-use crate::exec_err_to_io;
+use crate::{
+    bound_capture, bound_status, sanitize_stderr, validate_cli_flags_str, windows_argument_is_safe,
+};
 
 /// Failure while invoking `mix escript`.
 #[derive(Debug)]
@@ -125,6 +127,9 @@ impl Install for MixEscript {
         if let Some(key) = options.extra.keys().next() {
             return Err(MixError::UnsupportedOption(key.clone()));
         }
+        validate_cli_flags_str(&options.flags).map_err(|msg| {
+            MixError::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, msg))
+        })?;
         let mut cmd = self
             .command()
             .args(["escript.install", "hex", package.as_str()]);
@@ -135,15 +140,8 @@ impl Install for MixEscript {
         if self.force {
             cmd = cmd.arg("--force");
         }
-        cmd = cmd
-            .args(&options.flags)
-            .stdin(Stdio::inherit())
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::piped());
-        check(
-            cmd.exec()
-                .map_err(|err| MixError::Io(exec_err_to_io(err)))?,
-        )
+        cmd = cmd.args(&options.flags);
+        check(bound_status(cmd).map_err(MixError::Io)?)
     }
 }
 
@@ -158,19 +156,18 @@ impl Remove for MixEscript {
         if let Some(key) = options.extra.keys().next() {
             return Err(MixError::UnsupportedOption(key.clone()));
         }
+        if options.version.is_some() {
+            return Err(MixError::UnsupportedOption("version".into()));
+        }
+        validate_cli_flags_str(&options.flags).map_err(|msg| {
+            MixError::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, msg))
+        })?;
         let mut cmd = self.command().args(["escript.uninstall", package.as_str()]);
         if self.force {
             cmd = cmd.arg("--force");
         }
-        cmd = cmd
-            .args(&options.flags)
-            .stdin(Stdio::inherit())
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::piped());
-        check(
-            cmd.exec()
-                .map_err(|err| MixError::Io(exec_err_to_io(err)))?,
-        )
+        cmd = cmd.args(&options.flags);
+        check(bound_status(cmd).map_err(MixError::Io)?)
     }
 }
 
@@ -182,14 +179,16 @@ impl List for MixEscript {
             return Err(MixError::UnsupportedOption(key.clone()));
         }
         validate_query(query, true)?;
-        let output = self
-            .command()
-            .arg("escript")
-            .args(&options.flags)
-            .env("LC_ALL", "C")
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|err| MixError::Io(exec_err_to_io(err)))?;
+        validate_cli_flags_str(&options.flags).map_err(|msg| {
+            MixError::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, msg))
+        })?;
+        let output = bound_capture(
+            self.command()
+                .arg("escript")
+                .args(&options.flags)
+                .env("LC_ALL", "C"),
+        )
+        .map_err(MixError::Io)?;
         let stdout = check_capture(output)?;
         Ok(parse_escript_list(&stdout, query))
     }
@@ -229,9 +228,10 @@ fn validate_query(query: &str, allow_empty: bool) -> Result<(), MixError> {
     }
     if query.len() > 256
         || query.starts_with('-')
+        || !windows_argument_is_safe(query)
         || query
             .chars()
-            .any(|c| c == '\0' || c.is_control() || "&|^%<>\"`;$".contains(c))
+            .any(|c| c == '\0' || c.is_control() || "&|^%<>\"`;$!".contains(c))
     {
         return Err(MixError::InvalidQuery);
     }
@@ -268,7 +268,7 @@ fn check(output: Output) -> Result<(), MixError> {
     } else {
         Err(MixError::CommandFailed {
             status: output.status,
-            stderr: output.stderr,
+            stderr: sanitize_stderr(&output.stderr),
         })
     }
 }
@@ -277,7 +277,7 @@ fn check_capture(output: Output) -> Result<String, MixError> {
     if !output.status.success() {
         return Err(MixError::CommandFailed {
             status: output.status,
-            stderr: output.stderr,
+            stderr: sanitize_stderr(&output.stderr),
         });
     }
     String::from_utf8(output.stdout).map_err(|_| MixError::InvalidOutput)

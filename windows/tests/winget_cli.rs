@@ -116,4 +116,20 @@ fn winget_exact_id_scope_and_queries() {
     assert_eq!(hits.len(), 1);
     let listed = retry(|| winget.list("", &QueryOptions::default())).unwrap();
     assert_eq!(listed[0].version, "14.1.0");
+
+    let real_table = FakeBin::new(
+        "Name                    Id                      Version    Available  Source\n\
+         ------------------------------------------------------------------------------\n\
+         Visual Studio Code      Microsoft.VSCode        1.90.0     1.91.0     winget\n\
+         No package found for foo\n",
+    );
+    let wg_table = Winget::with_executable(real_table.path());
+    let vs = PackageName::new("Microsoft.VSCode").unwrap();
+    assert!(retry(|| wg_table.is_installed(&vs)).unwrap());
+    let foo = PackageName::new("foo").unwrap();
+    assert!(!retry(|| wg_table.is_installed(&foo)).unwrap());
+    let found = retry(|| wg_table.search("Code", &QueryOptions::default())).unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].name, "Microsoft.VSCode");
+    assert_eq!(found[0].version, "1.90.0");
 }

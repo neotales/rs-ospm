@@ -2,19 +2,18 @@
 //!
 //! [`Yum`] invokes `yum` directly without a shell or `sudo`. YUM uses
 //! `yum update` and `yum list installed` rather than DNF's subcommands.
-use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::process::{ExitStatus, Stdio};
+use std::process::ExitStatus;
 
-use neotales_exec::{Command, Output};
+use neotales_exec::Command;
 use neotales_ospm_core::{
     ActionOptions, Install, InstallFile, IsInstalled, List, Package, PackageName, QueryOptions,
     Remove, Search, Update, UpdateSources,
 };
 
-use crate::exec_err_to_io;
+use crate::rpm_cli::{self, RpmCliError};
 
 /// Failure while invoking YUM.
 #[derive(Debug)]
@@ -100,44 +99,16 @@ impl Yum {
     pub fn command(&self) -> Command {
         Command::new(&self.executable)
     }
+}
 
-    fn run_mutating(
-        &self,
-        verb: &str,
-        options: &ActionOptions,
-        args: &[&str],
-    ) -> Result<(), YumError> {
-        reject_action_extra(options)?;
-        let mut cmd = self.command().arg(verb);
-        if self.assume_yes {
-            cmd = cmd.arg("-y");
+impl From<RpmCliError> for YumError {
+    fn from(err: RpmCliError) -> Self {
+        match err {
+            RpmCliError::Io(e) => Self::Io(e),
+            RpmCliError::InvalidQuery => Self::InvalidQuery,
+            RpmCliError::UnsupportedOption(k) => Self::UnsupportedOption(k),
+            RpmCliError::CommandFailed { status, stderr } => Self::CommandFailed { status, stderr },
         }
-        cmd = cmd.args(&options.flags).args(args);
-        check(
-            cmd.stdin(Stdio::inherit())
-                .stdout(Stdio::inherit())
-                .stderr(Stdio::piped())
-                .exec()
-                .map_err(|err| YumError::Io(exec_err_to_io(err)))?,
-        )
-    }
-
-    fn text_output(
-        &self,
-        args: &[&str],
-        flags: &[String],
-        tail: Option<&str>,
-    ) -> Result<String, YumError> {
-        let mut cmd = self.command().args(args).args(flags);
-        if let Some(arg) = tail {
-            cmd = cmd.arg(arg);
-        }
-        let output = cmd
-            .env("LC_ALL", "C")
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|err| YumError::Io(exec_err_to_io(err)))?;
-        check_capture(output)
     }
 }
 
@@ -149,7 +120,13 @@ impl Install for Yum {
         package: &PackageName,
         options: &ActionOptions,
     ) -> Result<(), Self::Error> {
-        self.run_mutating("install", options, &[package.as_str()])
+        Ok(rpm_cli::run_mutating(
+            &self.executable,
+            "install",
+            self.assume_yes,
+            options,
+            &[package.as_str()],
+        )?)
     }
 }
 
@@ -161,7 +138,13 @@ impl Remove for Yum {
         package: &PackageName,
         options: &ActionOptions,
     ) -> Result<(), Self::Error> {
-        self.run_mutating("remove", options, &[package.as_str()])
+        Ok(rpm_cli::run_mutating(
+            &self.executable,
+            "remove",
+            self.assume_yes,
+            options,
+            &[package.as_str()],
+        )?)
     }
 }
 
@@ -173,7 +156,13 @@ impl Update for Yum {
         package: &PackageName,
         options: &ActionOptions,
     ) -> Result<(), Self::Error> {
-        self.run_mutating("update", options, &[package.as_str()])
+        Ok(rpm_cli::run_mutating(
+            &self.executable,
+            "update",
+            self.assume_yes,
+            options,
+            &[package.as_str()],
+        )?)
     }
 }
 
@@ -181,17 +170,7 @@ impl UpdateSources for Yum {
     type Error = YumError;
 
     fn update_sources_with_options(&self, options: &ActionOptions) -> Result<(), Self::Error> {
-        reject_action_extra(options)?;
-        let output = self
-            .command()
-            .arg("makecache")
-            .args(&options.flags)
-            .stdin(Stdio::inherit())
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::piped())
-            .exec()
-            .map_err(|err| YumError::Io(exec_err_to_io(err)))?;
-        check(output)
+        Ok(rpm_cli::run_makecache(&self.executable, options)?)
     }
 }
 
@@ -203,20 +182,12 @@ impl InstallFile for Yum {
         path: &Path,
         options: &ActionOptions,
     ) -> Result<(), Self::Error> {
-        reject_action_extra(options)?;
-        let abs = std::fs::canonicalize(path).map_err(YumError::Io)?;
-        let mut cmd = self.command().arg("install");
-        if self.assume_yes {
-            cmd = cmd.arg("-y");
-        }
-        cmd = cmd.args(&options.flags).arg(abs);
-        check(
-            cmd.stdin(Stdio::inherit())
-                .stdout(Stdio::inherit())
-                .stderr(Stdio::piped())
-                .exec()
-                .map_err(|err| YumError::Io(exec_err_to_io(err)))?,
-        )
+        Ok(rpm_cli::run_install_file(
+            &self.executable,
+            self.assume_yes,
+            path,
+            options,
+        )?)
     }
 }
 
@@ -224,27 +195,13 @@ impl List for Yum {
     type Error = YumError;
 
     fn list(&self, query: &str, options: &QueryOptions) -> Result<Vec<Package>, Self::Error> {
-        reject_extra(options)?;
-        validate_query(query, true)?;
-        let tail = (!query.is_empty()).then_some(query);
-        let stdout = match self.text_output(&["list", "installed"], &options.flags, tail) {
-            Ok(out) => out,
-            Err(YumError::CommandFailed { stderr, .. })
-                if String::from_utf8_lossy(&stderr)
-                    .to_ascii_lowercase()
-                    .contains("no matching") =>
-            {
-                return Ok(Vec::new());
-            }
-            Err(e) => return Err(e),
-        };
-        Ok(parse_whitespace_table(
-            &stdout,
-            query,
-            options.version.as_deref(),
-            true,
+        Ok(rpm_cli::list_installed(
+            &self.executable,
+            &["list", "installed"],
             &["Installed Packages", "Installed packages", "Loaded plugins"],
-        ))
+            query,
+            options,
+        )?)
     }
 }
 
@@ -253,9 +210,9 @@ impl IsInstalled for Yum {
 
     fn is_installed(&self, package: &PackageName) -> Result<bool, Self::Error> {
         let pkgs = self.list(package.as_str(), &QueryOptions::default())?;
-        Ok(pkgs.iter().any(|p| {
-            p.name == package.as_str() || p.name.starts_with(&format!("{}.", package.as_str()))
-        }))
+        Ok(pkgs
+            .iter()
+            .any(|p| rpm_cli::matches_package_arch(&p.name, package)))
     }
 }
 
@@ -263,115 +220,11 @@ impl Search for Yum {
     type Error = YumError;
 
     fn search(&self, query: &str, options: &QueryOptions) -> Result<Vec<Package>, Self::Error> {
-        reject_extra(options)?;
-        validate_query(query, false)?;
-        let stdout = self.text_output(&["search"], &options.flags, Some(query))?;
-        Ok(parse_whitespace_table(
-            &stdout,
-            query,
-            options.version.as_deref(),
-            false,
+        Ok(rpm_cli::search_packages(
+            &self.executable,
             &["===", "Loaded plugins", "Matched"],
-        ))
+            query,
+            options,
+        )?)
     }
-}
-
-fn reject_extra(options: &QueryOptions) -> Result<(), YumError> {
-    if let Some(key) = options.extra.keys().next() {
-        return Err(YumError::UnsupportedOption(key.clone()));
-    }
-    Ok(())
-}
-
-fn reject_action_extra(options: &ActionOptions) -> Result<(), YumError> {
-    if let Some(key) = options.extra.keys().next() {
-        return Err(YumError::UnsupportedOption(key.clone()));
-    }
-    Ok(())
-}
-
-fn validate_query(query: &str, allow_empty: bool) -> Result<(), YumError> {
-    if query.is_empty() {
-        return if allow_empty {
-            Ok(())
-        } else {
-            Err(YumError::InvalidQuery)
-        };
-    }
-    if query.len() > 256
-        || query.starts_with('-')
-        || query
-            .chars()
-            .any(|c| c == '\0' || c.is_control() || "&|^%<>\"`;$".contains(c))
-    {
-        return Err(YumError::InvalidQuery);
-    }
-    Ok(())
-}
-
-fn parse_whitespace_table(
-    stdout: &str,
-    query: &str,
-    wanted_ver: Option<&str>,
-    has_version_col: bool,
-    skip_prefixes: &[&str],
-) -> Vec<Package> {
-    let q_lower = query.trim().to_ascii_lowercase();
-    let mut pkgs = Vec::new();
-    for line in stdout.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty()
-            || trimmed
-                .chars()
-                .all(|c| c == '-' || c == '=' || c.is_whitespace())
-            || skip_prefixes.iter().any(|p| trimmed.starts_with(p))
-        {
-            continue;
-        }
-        let mut cols = trimmed.split_whitespace();
-        let Some(name) = cols.next() else {
-            continue;
-        };
-        let version = if has_version_col {
-            cols.next().unwrap_or("").to_owned()
-        } else {
-            String::new()
-        };
-        if !q_lower.is_empty() && !name.to_ascii_lowercase().contains(&q_lower) {
-            continue;
-        }
-        if wanted_ver.is_some_and(|w| w != version) {
-            continue;
-        }
-        pkgs.push(Package {
-            name: name.to_owned(),
-            version,
-            metadata: BTreeMap::new(),
-        });
-    }
-    pkgs
-}
-
-fn check(output: Output) -> Result<(), YumError> {
-    if output.status.success() {
-        Ok(())
-    } else {
-        Err(YumError::CommandFailed {
-            status: output.status,
-            stderr: output.stderr,
-        })
-    }
-}
-
-fn check_capture(output: Output) -> Result<String, YumError> {
-    if !output.status.success() {
-        return Err(YumError::CommandFailed {
-            status: output.status,
-            stderr: output.stderr,
-        });
-    }
-    String::from_utf8(output.stdout).map_err(|_| YumError::CommandFailed {
-        status: output.status,
-        stderr: b"non-UTF-8 yum stdout".to_vec(),
-    })
 }

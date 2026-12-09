@@ -3,14 +3,16 @@ use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::process::{ExitStatus, Stdio};
+use std::process::ExitStatus;
 
 use neotales_exec::{Command, Output};
 use neotales_ospm_core::{
     ActionOptions, Install, IsInstalled, List, Package, PackageName, QueryOptions, Remove, Search,
 };
 
-use crate::exec_err_to_io;
+use crate::{
+    bound_capture, bound_status, sanitize_stderr, validate_cli_flags_str, windows_argument_is_safe,
+};
 
 /// Failure while invoking `luarocks`.
 #[derive(Debug)]
@@ -131,6 +133,9 @@ impl Install for LuaRocks {
         if let Some(key) = options.extra.keys().next() {
             return Err(LuaRocksError::UnsupportedOption(key.clone()));
         }
+        validate_cli_flags_str(&options.flags).map_err(|msg| {
+            LuaRocksError::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, msg))
+        })?;
         let mut cmd = self.command().arg("install");
         if self.local {
             cmd = cmd.arg("--local");
@@ -140,13 +145,7 @@ impl Install for LuaRocks {
             validate_version(version)?;
             cmd = cmd.arg(version);
         }
-        check(
-            cmd.stdin(Stdio::inherit())
-                .stdout(Stdio::inherit())
-                .stderr(Stdio::piped())
-                .exec()
-                .map_err(|err| LuaRocksError::Io(exec_err_to_io(err)))?,
-        )
+        check(bound_status(cmd).map_err(LuaRocksError::Io)?)
     }
 }
 
@@ -161,20 +160,19 @@ impl Remove for LuaRocks {
         if let Some(key) = options.extra.keys().next() {
             return Err(LuaRocksError::UnsupportedOption(key.clone()));
         }
+        validate_cli_flags_str(&options.flags).map_err(|msg| {
+            LuaRocksError::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, msg))
+        })?;
         let mut cmd = self.command().arg("remove");
         if self.local {
             cmd = cmd.arg("--local");
         }
-        cmd = cmd
-            .args(&options.flags)
-            .arg(package.as_str())
-            .stdin(Stdio::inherit())
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::piped());
-        check(
-            cmd.exec()
-                .map_err(|err| LuaRocksError::Io(exec_err_to_io(err)))?,
-        )
+        cmd = cmd.args(&options.flags).arg(package.as_str());
+        if let Some(version) = &options.version {
+            validate_version(version)?;
+            cmd = cmd.arg(version);
+        }
+        check(bound_status(cmd).map_err(LuaRocksError::Io)?)
     }
 }
 
@@ -186,17 +184,19 @@ impl List for LuaRocks {
             return Err(LuaRocksError::UnsupportedOption(key.clone()));
         }
         validate_query(query, true)?;
+        validate_cli_flags_str(&options.flags).map_err(|msg| {
+            LuaRocksError::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, msg))
+        })?;
         let mut cmd = self.command().arg("list");
         if self.local {
             cmd = cmd.arg("--local");
         }
-        let output = cmd
-            .arg("--porcelain")
-            .args(&options.flags)
-            .env("LC_ALL", "C")
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|err| LuaRocksError::Io(exec_err_to_io(err)))?;
+        let output = bound_capture(
+            cmd.arg("--porcelain")
+                .args(&options.flags)
+                .env("LC_ALL", "C"),
+        )
+        .map_err(LuaRocksError::Io)?;
         let stdout = check_capture(output)?;
         Ok(parse_porcelain(&stdout, query, options.version.as_deref()))
     }
@@ -221,15 +221,17 @@ impl Search for LuaRocks {
             return Err(LuaRocksError::UnsupportedOption(key.clone()));
         }
         validate_query(query, false)?;
-        let output = self
-            .command()
-            .args(["search", "--porcelain"])
-            .args(&options.flags)
-            .arg(query)
-            .env("LC_ALL", "C")
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|err| LuaRocksError::Io(exec_err_to_io(err)))?;
+        validate_cli_flags_str(&options.flags).map_err(|msg| {
+            LuaRocksError::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, msg))
+        })?;
+        let output = bound_capture(
+            self.command()
+                .args(["search", "--porcelain"])
+                .args(&options.flags)
+                .arg(query)
+                .env("LC_ALL", "C"),
+        )
+        .map_err(LuaRocksError::Io)?;
         let stdout = check_capture(output)?;
         Ok(parse_porcelain(&stdout, "", options.version.as_deref()))
     }
@@ -258,9 +260,10 @@ fn validate_query(query: &str, allow_empty: bool) -> Result<(), LuaRocksError> {
     }
     if query.len() > 256
         || query.starts_with('-')
+        || !windows_argument_is_safe(query)
         || query
             .chars()
-            .any(|c| c == '\0' || c.is_control() || "&|^%<>\"`;$".contains(c))
+            .any(|c| c == '\0' || c.is_control() || "&|^%<>\"`;$!".contains(c))
     {
         return Err(LuaRocksError::InvalidQuery);
     }
@@ -307,7 +310,7 @@ fn check(output: Output) -> Result<(), LuaRocksError> {
     } else {
         Err(LuaRocksError::CommandFailed {
             status: output.status,
-            stderr: output.stderr,
+            stderr: sanitize_stderr(&output.stderr),
         })
     }
 }
@@ -316,7 +319,7 @@ fn check_capture(output: Output) -> Result<String, LuaRocksError> {
     if !output.status.success() {
         return Err(LuaRocksError::CommandFailed {
             status: output.status,
-            stderr: output.stderr,
+            stderr: sanitize_stderr(&output.stderr),
         });
     }
     String::from_utf8(output.stdout).map_err(|_| LuaRocksError::InvalidOutput)

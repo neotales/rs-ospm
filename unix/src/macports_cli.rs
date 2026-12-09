@@ -11,7 +11,7 @@ use neotales_ospm_core::{
     Update, UpdateSources,
 };
 
-use crate::exec_err_to_io;
+use crate::{bound_capture, bound_status, exec_err_to_io, validate_cli_flags};
 
 /// Failure while invoking MacPorts.
 #[derive(Debug)]
@@ -97,28 +97,38 @@ impl MacPorts {
         options: &ActionOptions,
     ) -> Result<(), MacPortsError> {
         reject_action_extra(options)?;
-        let output = self
-            .command()
-            .arg(verb)
-            .args(&options.flags)
-            .args(["--", package.as_str()])
-            .stdin(Stdio::inherit())
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::piped())
-            .exec()
-            .map_err(|err| MacPortsError::Io(exec_err_to_io(err)))?;
+        if options.version.is_some() {
+            return Err(MacPortsError::UnsupportedOption("version".to_owned()));
+        }
+        if is_pseudo_port(package.as_str()) {
+            return Err(MacPortsError::InvalidQuery);
+        }
+        validate_flags(&options.flags)?;
+        let output = bound_status(
+            self.command()
+                .arg(verb)
+                .args(&options.flags)
+                .args(["--", package.as_str()])
+                .stdin(Stdio::inherit())
+                .stdout(Stdio::inherit())
+                .stderr(Stdio::piped()),
+        )
+        .exec()
+        .map_err(|err| MacPortsError::Io(exec_err_to_io(err)))?;
         check(output)
     }
 
     fn text_output(&self, args: &[&str], flags: &[String]) -> Result<String, MacPortsError> {
-        let output = self
-            .command()
-            .args(args)
-            .args(flags)
-            .env("LC_ALL", "C")
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|err| MacPortsError::Io(exec_err_to_io(err)))?;
+        validate_flags(flags)?;
+        let output = bound_capture(
+            self.command()
+                .args(args)
+                .args(flags)
+                .env("LC_ALL", "C")
+                .stdin(Stdio::null()),
+        )
+        .output()
+        .map_err(|err| MacPortsError::Io(exec_err_to_io(err)))?;
         check_capture(output)
     }
 }
@@ -164,15 +174,20 @@ impl UpdateSources for MacPorts {
 
     fn update_sources_with_options(&self, options: &ActionOptions) -> Result<(), Self::Error> {
         reject_action_extra(options)?;
-        let output = self
-            .command()
-            .arg("selfupdate")
-            .args(&options.flags)
-            .stdin(Stdio::inherit())
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::piped())
-            .exec()
-            .map_err(|err| MacPortsError::Io(exec_err_to_io(err)))?;
+        if options.version.is_some() {
+            return Err(MacPortsError::UnsupportedOption("version".to_owned()));
+        }
+        validate_flags(&options.flags)?;
+        let output = bound_status(
+            self.command()
+                .arg("selfupdate")
+                .args(&options.flags)
+                .stdin(Stdio::inherit())
+                .stdout(Stdio::inherit())
+                .stderr(Stdio::piped()),
+        )
+        .exec()
+        .map_err(|err| MacPortsError::Io(exec_err_to_io(err)))?;
         check(output)
     }
 }
@@ -183,6 +198,7 @@ impl List for MacPorts {
     fn list(&self, query: &str, options: &QueryOptions) -> Result<Vec<Package>, Self::Error> {
         reject_extra(options)?;
         validate_query(query, true)?;
+        validate_version_opt(options.version.as_deref())?;
         let stdout = self.text_output(&["installed"], &options.flags)?;
         Ok(parse_installed(&stdout, query, options.version.as_deref()))
     }
@@ -192,8 +208,11 @@ impl IsInstalled for MacPorts {
     type Error = MacPortsError;
 
     fn is_installed(&self, package: &PackageName) -> Result<bool, Self::Error> {
-        Ok(self
-            .list(package.as_str(), &QueryOptions::default())?
+        if is_pseudo_port(package.as_str()) {
+            return Err(MacPortsError::InvalidQuery);
+        }
+        let stdout = self.text_output(&["installed", "--", package.as_str()], &[])?;
+        Ok(parse_installed(&stdout, package.as_str(), None)
             .iter()
             .any(|p| p.name == package.as_str()))
     }
@@ -205,15 +224,18 @@ impl Search for MacPorts {
     fn search(&self, query: &str, options: &QueryOptions) -> Result<Vec<Package>, Self::Error> {
         reject_extra(options)?;
         validate_query(query, false)?;
-        let output = self
-            .command()
-            .args(["search", "--line"])
-            .args(&options.flags)
-            .args(["--", query])
-            .env("LC_ALL", "C")
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|err| MacPortsError::Io(exec_err_to_io(err)))?;
+        validate_version_opt(options.version.as_deref())?;
+        validate_flags(&options.flags)?;
+        let output = bound_capture(
+            self.command()
+                .args(["search", "--line"])
+                .args(&options.flags)
+                .args(["--", query])
+                .env("LC_ALL", "C")
+                .stdin(Stdio::null()),
+        )
+        .output()
+        .map_err(|err| MacPortsError::Io(exec_err_to_io(err)))?;
         let stdout = check_capture(output)?;
         Ok(parse_search_line(
             &stdout,
@@ -221,6 +243,39 @@ impl Search for MacPorts {
             options.version.as_deref(),
         ))
     }
+}
+
+fn is_pseudo_port(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "all"
+            | "installed"
+            | "outdated"
+            | "uninstalled"
+            | "active"
+            | "inactive"
+            | "leaves"
+            | "requested"
+            | "unrequested"
+            | "obsolete"
+            | "current"
+    )
+}
+
+fn validate_flags(flags: &[String]) -> Result<(), MacPortsError> {
+    if !validate_cli_flags(flags) {
+        return Err(MacPortsError::InvalidQuery);
+    }
+    Ok(())
+}
+
+fn validate_version_opt(version: Option<&str>) -> Result<(), MacPortsError> {
+    if let Some(v) = version
+        && (v.trim().is_empty() || v.len() > 128 || v.chars().any(|c| c == '\0' || c.is_control()))
+    {
+        return Err(MacPortsError::InvalidQuery);
+    }
+    Ok(())
 }
 
 fn reject_extra(options: &QueryOptions) -> Result<(), MacPortsError> {
@@ -261,7 +316,10 @@ fn parse_installed(stdout: &str, query: &str, wanted_ver: Option<&str>) -> Vec<P
     let mut pkgs = Vec::new();
     for line in stdout.lines() {
         let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with("The following ports") {
+        if trimmed.is_empty()
+            || trimmed.starts_with("The following ports")
+            || trimmed.starts_with("None of the specified ports")
+        {
             continue;
         }
         let mut cols = trimmed.split_whitespace();
@@ -294,19 +352,21 @@ fn parse_search_line(stdout: &str, query: &str, wanted_ver: Option<&str>) -> Vec
             continue;
         }
         let mut cols = trimmed.split('\t');
-        let (name, version, desc) = if let Some(n) = cols.next()
+        let (name, version, categories, desc) = if let Some(n) = cols.next()
             && let Some(v) = cols.next()
         {
-            (
-                n.trim().to_owned(),
-                v.trim().to_owned(),
-                cols.next().map(|s| s.trim().to_owned()),
-            )
+            let third = cols.next().map(|s| s.trim().to_owned());
+            let fourth = cols.next().map(|s| s.trim().to_owned());
+            if fourth.is_some() {
+                (n.trim().to_owned(), v.trim().to_owned(), third, fourth)
+            } else {
+                (n.trim().to_owned(), v.trim().to_owned(), None, third)
+            }
         } else {
             let mut ws = trimmed.split_whitespace();
             let Some(n) = ws.next() else { continue };
             let v = ws.next().unwrap_or("").to_owned();
-            (n.to_owned(), v, None)
+            (n.to_owned(), v, None, None)
         };
         if !q_lower.is_empty() && !name.to_ascii_lowercase().contains(&q_lower) {
             continue;
@@ -315,6 +375,11 @@ fn parse_search_line(stdout: &str, query: &str, wanted_ver: Option<&str>) -> Vec
             continue;
         }
         let mut metadata = BTreeMap::new();
+        if let Some(c) = categories
+            && !c.is_empty()
+        {
+            metadata.insert("categories".to_owned(), c);
+        }
         if let Some(d) = desc
             && !d.is_empty()
         {

@@ -170,7 +170,13 @@ impl PackageName {
     pub fn new(name: impl Into<String>) -> Result<Self, InvalidPackageName> {
         let name = name.into();
         if name.is_empty()
+            || name.len() > 256
+            || name == "."
+            || name == ".."
             || name.starts_with('-')
+            || name.starts_with(':')
+            || name.ends_with(':')
+            || name.matches(':').count() > 1
             || !name
                 .bytes()
                 .all(|c| c.is_ascii_alphanumeric() || b".+-_:".contains(&c))
@@ -349,5 +355,25 @@ pub trait InstallFile {
     /// Install the package file, leaving dependency handling to the manager.
     fn install_file(&self, path: &Path) -> Result<(), Self::Error> {
         self.install_file_with_options(path, &ActionOptions::default())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PackageName;
+
+    #[test]
+    fn package_name_validation_rejects_traversal_oversized_and_bad_colons() {
+        for valid in ["curl", "libc6:amd64", "g++", "python3.12", "foo_bar+1"] {
+            assert!(PackageName::new(valid).is_ok(), "{valid:?}");
+        }
+        assert!(PackageName::new("a".repeat(256)).is_ok());
+        assert!(PackageName::new("a".repeat(257)).is_err());
+
+        for invalid in [
+            "", ".", "..", "-flag", ":amd64", "libc6:", "foo::bar", "a:b:c", "foo bar", "foo/bar",
+        ] {
+            assert!(PackageName::new(invalid).is_err(), "{invalid:?}");
+        }
     }
 }

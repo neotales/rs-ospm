@@ -275,7 +275,7 @@ fn a_relative_install_root_resolves_against_the_working_directory() {
     assert_eq!(deno.bin_directory().unwrap(), work.join("root").join("bin"));
     let installed = with_deno_retry(|| deno.install_global(&tool)).unwrap();
 
-    assert_eq!(fake.cwd(), work);
+    assert_eq!(fake.cwd(), fs::canonicalize(&work).unwrap());
     assert_eq!(
         installed.launcher,
         work.join("root").join("bin").join("example-tool")
@@ -300,7 +300,7 @@ fn global_operations_use_the_working_directory_not_the_project_directory() {
 
     with_deno_retry(|| deno.install_global(&tool)).unwrap();
 
-    assert_eq!(fake.cwd(), work);
+    assert_eq!(fake.cwd(), fs::canonicalize(&work).unwrap());
 }
 
 #[test]
@@ -309,4 +309,16 @@ fn command_has_no_arguments() {
     let command = deno.command();
     assert_eq!(command.get_program(), Path::new("/opt/deno"));
     assert_eq!(command.get_args().count(), 0);
+}
+
+#[test]
+fn is_global_installed_ignores_directories_at_launcher_path() {
+    let temp = TempDir::new().unwrap();
+    let root = root(&temp);
+    fs::create_dir_all(root.join("bin").join("example-tool")).unwrap();
+    let fake = FakeDeno::new(0);
+    let deno = Deno::with_executable(fake.executable()).with_install_root(&root);
+    let name = neotales_ospm_lang_tools::deno::ExecutableName::new("example-tool").unwrap();
+
+    assert!(!deno.is_global_installed(&name).unwrap());
 }

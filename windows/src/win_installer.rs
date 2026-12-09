@@ -1,12 +1,15 @@
 //! Checksum-verified Windows installer runner and portable payload extractor.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::error::Error as StdError;
 use std::fmt;
-use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Seek, Write};
+#[cfg(feature = "installers-https")]
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 #[cfg(feature = "installers-https")]
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use neotales_exec::{Command, Output};
@@ -22,10 +25,14 @@ use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 use zip::ZipArchive;
 
+use crate::MAX_CLI_OUTPUT_BYTES;
+
 /// Default maximum compressed installer download size (512 MiB).
 pub const DEFAULT_DOWNLOAD_LIMIT: u64 = 512 * 1024 * 1024;
 /// Default maximum total decompressed ZIP extraction size for portable MSIX/Squirrel (1 GiB).
 pub const DEFAULT_EXTRACT_LIMIT: u64 = 1024 * 1024 * 1024;
+const MAX_PORTABLE_ZIP_ENTRIES: usize = 65_536;
+const DEFAULT_INSTALLER_TIMEOUT: Duration = Duration::from_secs(900);
 #[cfg(feature = "installers-https")]
 const MAX_REDIRECTS: usize = 10;
 
@@ -393,16 +400,62 @@ fn validate_target_dir(path: &Path, require_absolute: bool) -> Result<(), Error>
     Ok(())
 }
 
+fn validate_arg_list(args: &[String], msg: &'static str) -> Result<(), Error> {
+    for arg in args {
+        if arg.chars().any(|c| c == '\0' || c.is_control()) {
+            return Err(Error::Invalid(msg));
+        }
+    }
+    Ok(())
+}
+
+fn system32_executable(relative: &str, fallback: &str) -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(root) = std::env::var_os("SystemRoot").or_else(|| std::env::var_os("WINDIR")) {
+            let candidate = PathBuf::from(root).join("System32").join(relative);
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+    let _ = relative;
+    PathBuf::from(fallback)
+}
+
 fn msiexec_path(req: &InstallRequest) -> PathBuf {
     req.msiexec_executable
         .clone()
-        .unwrap_or_else(|| PathBuf::from("msiexec"))
+        .unwrap_or_else(|| system32_executable("msiexec.exe", "msiexec"))
 }
 
 fn powershell_path(req: &InstallRequest) -> PathBuf {
-    req.powershell_executable
-        .clone()
-        .unwrap_or_else(|| PathBuf::from("powershell"))
+    req.powershell_executable.clone().unwrap_or_else(|| {
+        system32_executable(r"WindowsPowerShell\v1.0\powershell.exe", "powershell")
+    })
+}
+
+fn encode_base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = chunk.get(1).copied().unwrap_or(0);
+        let b2 = chunk.get(2).copied().unwrap_or(0);
+        out.push(TABLE[(b0 >> 2) as usize] as char);
+        out.push(TABLE[((b0 & 0x03) << 4 | (b1 >> 4)) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((b1 & 0x0F) << 2 | (b2 >> 6)) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(b2 & 0x3F) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
 }
 
 /// Plans the exact process invocation for `installer_path` and `req`.
@@ -417,6 +470,10 @@ pub fn plan_install(
         .to_str()
         .ok_or(Error::Invalid("installer path must be valid UTF-8"))?;
     validate_safe_text(inst_str, "unsafe characters in installer path")?;
+    validate_arg_list(&req.silent_args, "unsafe characters in silent_args")?;
+    if let InstallMode::Portable(cfg) = &req.mode {
+        validate_arg_list(&cfg.extra_args, "unsafe characters in extra_args")?;
+    }
 
     match (&req.mode, req.kind) {
         (InstallMode::Portable(cfg), InstallerKind::Msix | InstallerKind::Appx) => {
@@ -520,14 +577,20 @@ pub fn plan_install(
                     "MSIX/AppX standard installs do not accept a custom target_dir".to_owned(),
                 ));
             }
-            let escaped_path = inst_str.replace('\'', "''");
+            if inst_str.contains(['*', '?']) {
+                return Err(Error::Invalid("wildcard characters in MSIX/AppX path"));
+            }
+            let pkg_b64 = encode_base64(inst_str.as_bytes());
+            let pkg_expr = format!(
+                "([System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('{pkg_b64}')))"
+            );
             let mut ps = match req.scope {
                 InstallScope::Machine => format!(
-                    "Add-AppxProvisionedPackage -Online -PackagePath '{escaped_path}' -SkipLicense"
+                    "Add-AppxProvisionedPackage -Online -PackagePath {pkg_expr} -SkipLicense"
                 ),
                 InstallScope::User | InstallScope::Default => {
                     let mut cmd =
-                        format!("Add-AppxPackage -Path '{escaped_path}' -ForceApplicationShutdown");
+                        format!("Add-AppxPackage -Path {pkg_expr} -ForceApplicationShutdown");
                     if req.allow_unsigned_appx {
                         cmd.push_str(" -AllowUnsigned");
                     }
@@ -537,9 +600,9 @@ pub fn plan_install(
             if let Some(log) = &req.log_file {
                 let log_str = log.to_str().ok_or(Error::Invalid("invalid log path"))?;
                 validate_safe_text(log_str, "unsafe characters in log path")?;
-                let escaped_log = log_str.replace('\'', "''");
+                let log_b64 = encode_base64(log_str.as_bytes());
                 ps.push_str(&format!(
-                    " *>&1 | Out-File -FilePath '{escaped_log}' -Encoding utf8"
+                    " *>&1 | Out-File -LiteralPath ([System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('{log_b64}'))) -Encoding utf8"
                 ));
             }
             Ok(Some(PlannedCommand {
@@ -869,7 +932,10 @@ impl WinInstaller {
     /// Creates a new [`WinInstaller`] enforcing HTTPS-only redirects.
     #[cfg(feature = "installers-https")]
     pub fn new() -> Result<Self, Error> {
-        Self::with_timeout(Duration::from_secs(60))
+        let client = shared_https_client()?.clone();
+        Ok(Self {
+            client: Some(client),
+        })
     }
 
     /// Creates a [`WinInstaller`] with an explicit HTTP timeout.
@@ -890,33 +956,37 @@ impl WinInstaller {
         req: &InstallRequest,
     ) -> Result<InstallOutcome, Error> {
         let parsed = reqwest::Url::parse(url).map_err(|_| Error::Invalid("invalid HTTPS URL"))?;
-        if parsed.scheme() != "https" || parsed.host_str().is_none() {
-            return Err(Error::Invalid("installer URL must use HTTPS"));
+        if !validate_https_url(&parsed) {
+            return Err(Error::Invalid(
+                "installer URL must use public HTTPS without credentials",
+            ));
         }
         let expected = validate_sha256_hex(expected_sha256)?;
-        let fallback_client;
         let client = match &self.client {
             Some(c) => c,
-            None => {
-                fallback_client = build_https_client(Duration::from_secs(60))?;
-                &fallback_client
-            }
+            None => shared_https_client()?,
         };
-        let resp = client.get(parsed.clone()).send().map_err(Error::Http)?;
+        let resp = client
+            .get(parsed.clone())
+            .send()
+            .map_err(|e| Error::Http(e.without_url()))?;
         let status = resp.status();
         if !status.is_success() {
             return Err(Error::Status(status));
         }
+        if resp
+            .content_length()
+            .is_some_and(|len| len > req.max_download_bytes)
+        {
+            return Err(Error::DownloadLimitExceeded);
+        }
 
         let staging = TempDir::new().map_err(Error::Io)?;
-        let filename = parsed
-            .path_segments()
-            .and_then(|mut s| s.next_back())
-            .filter(|s| !s.is_empty() && !s.contains('/') && !s.contains('\\'))
-            .unwrap_or(default_filename(req.kind));
+        let filename = staged_filename(req.kind, &parsed);
         let staged_path = staging.path().join(filename);
-        stream_and_verify(resp, &staged_path, req.max_download_bytes, &expected)?;
-        self.execute_verified(&staged_path, req)
+        let verified_file =
+            stream_and_verify(resp, &staged_path, req.max_download_bytes, &expected)?;
+        self.execute_verified(&staged_path, Some(verified_file), req)
     }
 
     /// Verifies a local installer artifact against `expected_sha256` and installs/extracts per `req`.
@@ -927,13 +997,14 @@ impl WinInstaller {
         req: &InstallRequest,
     ) -> Result<InstallOutcome, Error> {
         let expected = validate_sha256_hex(expected_sha256)?;
-        verify_file_sha256(installer_path, &expected)?;
-        self.execute_verified(installer_path, req)
+        let verified_file = verify_file_sha256(installer_path, &expected)?;
+        self.execute_verified(installer_path, Some(verified_file), req)
     }
 
     fn execute_verified(
         &self,
         installer_path: &Path,
+        mut verified_file: Option<File>,
         req: &InstallRequest,
     ) -> Result<InstallOutcome, Error> {
         let planned = plan_install(installer_path, req)?;
@@ -942,16 +1013,30 @@ impl WinInstaller {
                 let InstallMode::Portable(cfg) = &req.mode else {
                     return Err(Error::Invalid("direct extraction requires portable mode"));
                 };
-                let count = extract_portable_zip(
-                    installer_path,
-                    &cfg.target_dir,
-                    req.kind,
-                    req.max_extract_bytes,
-                )?;
+                let mut file = match verified_file.take() {
+                    Some(f) => f,
+                    None => File::open(installer_path).map_err(Error::Io)?,
+                };
+                file.rewind().map_err(Error::Io)?;
+                let (file, count) =
+                    extract_portable_zip(file, &cfg.target_dir, req.kind, req.max_extract_bytes)?;
                 if cfg.keep_installer_copy
-                    && let Some(name) = installer_path.file_name()
+                    && let Some(name) = installer_path.file_name().and_then(|s| s.to_str())
+                    && !is_unsafe_archive_segment(name)
                 {
-                    fs::copy(installer_path, cfg.target_dir.join(name)).map_err(Error::Io)?;
+                    let mut src = file;
+                    src.rewind().map_err(Error::Io)?;
+                    let mut dst = OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(cfg.target_dir.join(name))
+                        .map_err(Error::Io)?;
+                    let limit = req.max_download_bytes;
+                    let mut limited = (&mut src).take(limit.saturating_add(1));
+                    let copied = io::copy(&mut limited, &mut dst).map_err(Error::Io)?;
+                    if copied > limit {
+                        return Err(Error::DownloadLimitExceeded);
+                    }
                 }
                 Ok(InstallOutcome {
                     kind: req.kind,
@@ -963,6 +1048,7 @@ impl WinInstaller {
                 })
             }
             Some(cmd_plan) => {
+                drop(verified_file);
                 let output = run_planned(&cmd_plan)?;
                 let code = output.status.code().unwrap_or(-1);
                 let exit_outcome = classify_exit_code(
@@ -990,30 +1076,112 @@ impl WinInstaller {
 }
 
 #[cfg(feature = "installers-https")]
+fn shared_https_client() -> Result<&'static Client, Error> {
+    static CLIENT: OnceLock<Result<Client, String>> = OnceLock::new();
+    match CLIENT
+        .get_or_init(|| build_https_client(Duration::from_secs(60)).map_err(|e| e.to_string()))
+    {
+        Ok(client) => Ok(client),
+        Err(msg) => Err(Error::Io(io::Error::other(msg.clone()))),
+    }
+}
+
+#[cfg(feature = "installers-https")]
+fn is_forbidden_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_forbidden_v4(v4),
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_forbidden_v4(mapped);
+            }
+            let segs = v6.segments();
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (segs[0] & 0xfe00) == 0xfc00
+                || (segs[0] & 0xffc0) == 0xfe80
+                || (segs[0] == 0x2001 && segs[1] == 0x0db8)
+        }
+    }
+}
+
+#[cfg(feature = "installers-https")]
+fn is_forbidden_v4(v4: Ipv4Addr) -> bool {
+    let o = v4.octets();
+    v4.is_loopback()
+        || v4.is_private()
+        || v4.is_link_local()
+        || v4.is_broadcast()
+        || v4.is_multicast()
+        || v4.is_unspecified()
+        || (o[0] == 100 && (64..=127).contains(&o[1]))
+        || (o[0] == 192 && o[1] == 0 && o[2] == 2)
+        || (o[0] == 198 && o[1] == 51 && o[2] == 100)
+        || (o[0] == 203 && o[1] == 0 && o[2] == 113)
+        || o[0] == 0
+}
+
+#[cfg(feature = "installers-https")]
+fn validate_https_url(url: &reqwest::Url) -> bool {
+    if url.scheme() != "https"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.cannot_be_a_base()
+    {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    if let Ok(ip) = bare.parse::<IpAddr>() {
+        return !is_forbidden_ip(ip);
+    }
+    !host.eq_ignore_ascii_case("localhost") && !host.to_ascii_lowercase().ends_with(".localhost")
+}
+
+#[cfg(feature = "installers-https")]
 fn build_https_client(timeout: Duration) -> Result<Client, Error> {
     let policy = Policy::custom(|attempt| {
-        if attempt.url().scheme() == "https" && attempt.previous().len() <= MAX_REDIRECTS {
+        if validate_https_url(attempt.url()) && attempt.previous().len() <= MAX_REDIRECTS {
             attempt.follow()
         } else {
             attempt.stop()
         }
     });
     Client::builder()
+        .https_only(true)
+        .connect_timeout(Duration::from_secs(30))
         .timeout(timeout)
         .redirect(policy)
         .build()
-        .map_err(Error::Http)
+        .map_err(|e| Error::Http(e.without_url()))
 }
 
 #[cfg(feature = "installers-https")]
-fn default_filename(kind: InstallerKind) -> &'static str {
+fn staged_filename(kind: InstallerKind, url: &reqwest::Url) -> &'static str {
     match kind {
         InstallerKind::Msi => "installer.msi",
         InstallerKind::Msix => "installer.msix",
         InstallerKind::Appx => "installer.appx",
+        InstallerKind::Squirrel => {
+            let last = url
+                .path_segments()
+                .and_then(|mut s| s.next_back())
+                .unwrap_or("");
+            if last.len() >= 6 && last[last.len() - 6..].eq_ignore_ascii_case(".nupkg") {
+                "installer.nupkg"
+            } else if last.len() >= 4 && last[last.len() - 4..].eq_ignore_ascii_case(".zip") {
+                "installer.zip"
+            } else {
+                "installer.exe"
+            }
+        }
         InstallerKind::Nsis
         | InstallerKind::InnoSetup
-        | InstallerKind::Squirrel
         | InstallerKind::WixBurn
         | InstallerKind::CustomExe => "installer.exe",
     }
@@ -1025,8 +1193,13 @@ fn stream_and_verify(
     dest: &Path,
     max_bytes: u64,
     expected_sha256: &str,
-) -> Result<(), Error> {
-    let mut file = File::create(dest).map_err(Error::Io)?;
+) -> Result<File, Error> {
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(dest)
+        .map_err(Error::Io)?;
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     let mut total: u64 = 0;
@@ -1050,10 +1223,11 @@ fn stream_and_verify(
             actual,
         });
     }
-    Ok(())
+    file.rewind().map_err(Error::Io)?;
+    Ok(file)
 }
 
-fn verify_file_sha256(path: &Path, expected_sha256: &str) -> Result<(), Error> {
+fn verify_file_sha256(path: &Path, expected_sha256: &str) -> Result<File, Error> {
     let mut file = File::open(path).map_err(Error::Io)?;
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
@@ -1071,7 +1245,8 @@ fn verify_file_sha256(path: &Path, expected_sha256: &str) -> Result<(), Error> {
             actual,
         });
     }
-    Ok(())
+    file.rewind().map_err(Error::Io)?;
+    Ok(file)
 }
 
 fn hex_lower(bytes: &[u8]) -> String {
@@ -1098,21 +1273,66 @@ fn run_planned(plan: &PlannedCommand) -> Result<Output, Error> {
         }
     }
     cmd.stdin(Stdio::null())
+        .max_output_bytes(MAX_CLI_OUTPUT_BYTES)
+        .timeout(DEFAULT_INSTALLER_TIMEOUT)
         .output()
         .map_err(|err| Error::Io(crate::exec_err_to_io(err)))
 }
 
+fn is_windows_reserved_stem(segment: &str) -> bool {
+    let stem = segment.split('.').next().unwrap_or(segment);
+    matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+fn is_unsafe_archive_segment(segment: &str) -> bool {
+    segment.is_empty()
+        || segment == "."
+        || segment == ".."
+        || segment.ends_with(['.', ' '])
+        || segment.chars().any(|c| c == '\0' || c.is_control())
+        || is_windows_reserved_stem(segment)
+}
+
 fn extract_portable_zip(
-    archive_path: &Path,
+    file: File,
     target_dir: &Path,
     kind: InstallerKind,
     max_extract_bytes: u64,
-) -> Result<usize, Error> {
+) -> Result<(File, usize), Error> {
     fs::create_dir_all(target_dir).map_err(Error::Io)?;
-    let file = File::open(archive_path).map_err(Error::Io)?;
     let mut archive = ZipArchive::new(file).map_err(|e| Error::Zip(e.to_string()))?;
+    if archive.len() > MAX_PORTABLE_ZIP_ENTRIES {
+        return Err(Error::Zip(
+            "archive exceeds maximum permitted entry count".to_owned(),
+        ));
+    }
     let mut total_written: u64 = 0;
     let mut extracted_files: usize = 0;
+    let mut seen_paths = HashSet::new();
 
     for i in 0..archive.len() {
         let entry = archive.by_index(i).map_err(|e| Error::Zip(e.to_string()))?;
@@ -1124,6 +1344,14 @@ fn extract_portable_zip(
                 "symlinks inside installer archives are rejected".to_owned(),
             ));
         }
+        if let Some(mode) = entry.unix_mode() {
+            let file_type = mode & 0o170_000;
+            if file_type != 0 && file_type != 0o100_000 {
+                return Err(Error::Zip(
+                    "non-regular file entry inside installer archive is rejected".to_owned(),
+                ));
+            }
+        }
         let raw_name = entry
             .name()
             .map_err(|e| Error::Zip(e.to_string()))?
@@ -1132,11 +1360,22 @@ fn extract_portable_zip(
         let Some(mapped) = map_portable_entry(kind, &rel) else {
             continue;
         };
+        let key = mapped.to_string_lossy().to_ascii_lowercase();
+        if !seen_paths.insert(key) {
+            return Err(Error::Zip(format!(
+                "duplicate archive path collision for `{}`",
+                mapped.display()
+            )));
+        }
         let out_path = target_dir.join(&mapped);
         if let Some(parent) = out_path.parent() {
             fs::create_dir_all(parent).map_err(Error::Io)?;
         }
-        let mut out_file = File::create(&out_path).map_err(Error::Io)?;
+        let mut out_file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&out_path)
+            .map_err(Error::Io)?;
         let mut limited = entry.take(
             max_extract_bytes
                 .saturating_sub(total_written)
@@ -1158,10 +1397,13 @@ fn extract_portable_zip(
         }
         extracted_files += 1;
     }
-    Ok(extracted_files)
+    Ok((archive.into_inner(), extracted_files))
 }
 
 fn sanitize_relative_path(name: &str) -> Result<PathBuf, Error> {
+    if name.chars().any(|c| c == '\0' || c.is_control()) {
+        return Err(Error::Zip(format!("unsafe archive path `{name}`")));
+    }
     let normalized = name.replace('\\', "/");
     if normalized.starts_with('/') || normalized.contains(':') {
         return Err(Error::Zip(format!("unsafe archive path `{name}`")));
@@ -1169,7 +1411,15 @@ fn sanitize_relative_path(name: &str) -> Result<PathBuf, Error> {
     let mut rel = PathBuf::new();
     for comp in Path::new(&normalized).components() {
         match comp {
-            Component::Normal(seg) => rel.push(seg),
+            Component::Normal(seg) => {
+                let seg_str = seg
+                    .to_str()
+                    .ok_or_else(|| Error::Zip(format!("non-UTF-8 archive path `{name}`")))?;
+                if is_unsafe_archive_segment(seg_str) {
+                    return Err(Error::Zip(format!("unsafe archive path `{name}`")));
+                }
+                rel.push(seg);
+            }
             Component::CurDir => {}
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
                 return Err(Error::Zip(format!("unsafe archive path `{name}`")));
@@ -1186,10 +1436,14 @@ fn map_portable_entry(kind: InstallerKind, rel: &Path) -> Option<PathBuf> {
     let rel_str = rel.to_string_lossy();
     match kind {
         InstallerKind::Msix | InstallerKind::Appx => {
+            let first_is_appx_meta = matches!(
+                rel.components().next(),
+                Some(Component::Normal(seg)) if seg.eq_ignore_ascii_case("AppxMetadata")
+            );
             if rel_str.eq_ignore_ascii_case("[Content_Types].xml")
                 || rel_str.eq_ignore_ascii_case("AppxSignature.p7x")
                 || rel_str.eq_ignore_ascii_case("AppxBlockMap.xml")
-                || rel_str.starts_with("AppxMetadata/")
+                || first_is_appx_meta
             {
                 return None;
             }

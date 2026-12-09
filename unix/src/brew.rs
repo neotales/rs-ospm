@@ -18,18 +18,19 @@ use std::process::{ExitStatus, Stdio};
 use neotales_exec::Command;
 use serde_json::Value;
 
-use crate::exec_err_to_io;
+use crate::{bound_capture, bound_status, exec_err_to_io};
 
 /// Environment variables every wrapped operation sets.
 ///
 /// These keep an operation from updating metadata, cleaning old files,
-/// autoremoving unused dependencies, or repairing unrelated dependents. The
-/// raw [`Brew::command`] does not apply them.
-const OPERATION_ENVIRONMENT: [(&str, &str); 4] = [
+/// autoremoving unused dependencies, prompting interactively, or repairing
+/// unrelated dependents. The raw [`Brew::command`] does not apply them.
+const OPERATION_ENVIRONMENT: [(&str, &str); 5] = [
     ("HOMEBREW_NO_AUTO_UPDATE", "1"),
     ("HOMEBREW_NO_AUTOREMOVE", "1"),
     ("HOMEBREW_NO_INSTALL_CLEANUP", "1"),
     ("HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK", "1"),
+    ("NONINTERACTIVE", "1"),
 ];
 
 /// A Homebrew executable invoked as an external process.
@@ -131,11 +132,12 @@ impl Brew {
         I: IntoIterator<Item = S>,
         S: AsRef<std::ffi::OsStr>,
     {
+        let flags = collect_validated_flags(flags)?;
         let command = self
             .operation_command()
             .env("HOMEBREW_NO_INSTALL_UPGRADE", "1")
             .args(["install", "--formula", "--no-ask"])
-            .args(flags)
+            .args(&flags)
             .arg(formula.as_str());
         run(command)
     }
@@ -151,11 +153,12 @@ impl Brew {
         I: IntoIterator<Item = S>,
         S: AsRef<std::ffi::OsStr>,
     {
+        let flags = collect_validated_flags(flags)?;
         let command = self
             .operation_command()
             .env("HOMEBREW_NO_INSTALL_UPGRADE", "1")
             .args(["install", "--cask", "--no-ask"])
-            .args(flags)
+            .args(&flags)
             .arg(cask.as_str());
         run(command)
     }
@@ -175,10 +178,11 @@ impl Brew {
         I: IntoIterator<Item = S>,
         S: AsRef<std::ffi::OsStr>,
     {
+        let flags = collect_validated_flags(flags)?;
         let command = self
             .operation_command()
             .args(["uninstall", "--formula"])
-            .args(flags)
+            .args(&flags)
             .arg(formula.as_str());
         run(command)
     }
@@ -198,10 +202,11 @@ impl Brew {
         I: IntoIterator<Item = S>,
         S: AsRef<std::ffi::OsStr>,
     {
+        let flags = collect_validated_flags(flags)?;
         let command = self
             .operation_command()
             .args(["uninstall", "--cask"])
-            .args(flags)
+            .args(&flags)
             .arg(cask.as_str());
         run(command)
     }
@@ -221,10 +226,11 @@ impl Brew {
         I: IntoIterator<Item = S>,
         S: AsRef<std::ffi::OsStr>,
     {
+        let flags = collect_validated_flags(flags)?;
         let command = self
             .operation_command()
             .args(["upgrade", "--formula", "--no-ask"])
-            .args(flags)
+            .args(&flags)
             .arg(formula.as_str());
         run(command)
     }
@@ -240,28 +246,56 @@ impl Brew {
         I: IntoIterator<Item = S>,
         S: AsRef<std::ffi::OsStr>,
     {
+        let flags = collect_validated_flags(flags)?;
         let command = self
             .operation_command()
             .args(["upgrade", "--cask", "--no-ask"])
-            .args(flags)
+            .args(&flags)
             .arg(cask.as_str());
         run(command)
     }
 }
 
+fn collect_validated_flags<I, S>(flags: I) -> Result<Vec<std::ffi::OsString>, BrewError>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    let mut validated = Vec::new();
+    for flag in flags {
+        let os = flag.as_ref();
+        let text = os.to_str().ok_or_else(|| {
+            BrewError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "non-UTF-8 brew flag",
+            ))
+        })?;
+        if text.is_empty() || text.len() > 512 || text.chars().any(|c| c == '\0' || c.is_control())
+        {
+            return Err(BrewError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "unsafe brew flag",
+            )));
+        }
+        validated.push(os.to_os_string());
+    }
+    Ok(validated)
+}
+
 fn run(command: Command) -> Result<(), BrewError> {
-    let output = command
-        .stdin(Stdio::null())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::piped())
-        .exec()
-        .map_err(|err| BrewError::Io(exec_err_to_io(err)))?;
+    let output = bound_status(
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::piped()),
+    )
+    .exec()
+    .map_err(|err| BrewError::Io(exec_err_to_io(err)))?;
     check_status(output.status, output.stderr)
 }
 
 fn run_json(command: Command) -> Result<Value, BrewError> {
-    let output = command
-        .stdin(Stdio::null())
+    let output = bound_capture(command.stdin(Stdio::null()))
         .output()
         .map_err(|err| BrewError::Io(exec_err_to_io(err)))?;
     check_status(output.status, output.stderr)?;

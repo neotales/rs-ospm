@@ -6,6 +6,9 @@
 mod native {
     use std::ffi::{CStr, c_char};
     use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::sync::Mutex;
+
+    static APT_LOCK: Mutex<()> = Mutex::new(());
 
     /// Version of the C ABI.
     #[unsafe(no_mangle)]
@@ -17,7 +20,7 @@ mod native {
     ///
     /// # Safety
     /// `name` must be a valid, NUL-terminated string for the call's duration.
-    /// All accesses to libapt-pkg in the process must be serialized.
+    /// Concurrent accesses to libapt-pkg are serialized internally.
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn neotales_ospm_apt_is_installed(name: *const c_char) -> i32 {
         if name.is_null() {
@@ -28,6 +31,7 @@ mod native {
             Ok(name) if !name.is_empty() => name,
             _ => return -1,
         };
+        let _guard = APT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         catch_unwind(AssertUnwindSafe(|| {
             let mut cache = apt_pkg_native::Cache::get_singleton();
             let (name, arch) = name

@@ -112,7 +112,7 @@ printf '%s\n' "$@" > "$0.args"
 case "$1" in
   --show) printf 'curl:amd64\t1:8.0-1\tinstalled\nold\t1.0\tconfig-files\n' ;;
   search) printf 'curl - transfer data\n' ;;
-  --no-all-versions) printf 'Package: curl\nVersion: 1:8.0-1\nArchitecture: amd64\nDescription: transfer data\n extended description\n\n' ;;
+  --no-all-versions) printf 'Package: curl\nVersion: 1:8.0-1\nArchitecture: amd64\nHomepage:\nTag: \nDescription: transfer data\n extended description\n\n' ;;
   show) printf 'Package: curl\nVersion: 1:8.0-1\nArchitecture: amd64\n\nPackage: curl\nVersion: 1:7.0-1\nArchitecture: amd64\n\n' ;;
 esac
 "#).unwrap();

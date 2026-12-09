@@ -801,17 +801,24 @@ mod archive_script {
     }
 
     #[test]
-    fn scan_limit_is_shared_across_script_and_executable_scans() {
+    fn scan_limit_applies_to_single_pass_script_and_executable_scan() {
         let archive = tar_with_script("#!/bin/sh\nexit 0\n");
         let dir = tempfile::tempdir().unwrap();
-        let mut opts = options_with_script(dir.path(), &archive, "scripts/install.sh", vec![]);
-        opts.max_scan_bytes = archive.len() as u64 * 3 / 2;
-        let result = install_reader(Cursor::new(&archive), &opts);
+        let mut too_small = options_with_script(dir.path(), &archive, "scripts/install.sh", vec![]);
+        too_small.max_scan_bytes = archive.len() as u64 / 2;
+        let result = install_reader(Cursor::new(&archive), &too_small);
         assert!(
             matches!(result, Err(InstallError::ScanLimit)),
             "unexpected: {result:?}"
         );
         assert!(!dir.path().join("tool").exists());
+
+        let mut single_pass =
+            options_with_script(dir.path(), &archive, "scripts/install.sh", vec![]);
+        single_pass.max_scan_bytes = archive.len() as u64 * 3 / 2;
+        let installed = install_reader(Cursor::new(&archive), &single_pass).unwrap();
+        assert_eq!(installed, dir.path().join("tool"));
+        assert_eq!(std::fs::read(&installed).unwrap(), b"binary");
     }
 
     #[test]

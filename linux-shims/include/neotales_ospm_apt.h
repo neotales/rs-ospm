@@ -3,6 +3,10 @@
 
 #include <stdint.h>
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 /* ABI version is incremented for incompatible changes. */
 uint32_t neotales_ospm_apt_abi_version(void);
 
@@ -11,5 +15,9 @@ uint32_t neotales_ospm_apt_abi_version(void);
  * Callers must serialize all libapt-pkg access in the process.
  */
 int32_t neotales_ospm_apt_is_installed(const char *name);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif

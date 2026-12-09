@@ -5,7 +5,7 @@ mod npm_support;
 
 use std::path::Path;
 
-use neotales_ospm_core::{Install, List, PackageName, Remove};
+use neotales_ospm_core::{ActionOptions, Install, List, PackageName, Remove};
 use neotales_ospm_lang_tools::npm::{InvalidPackageSpec, Npm, NpmError, NpmPackage};
 use npm_support::{FakeProcess, with_npm_retry};
 
@@ -233,4 +233,25 @@ fn windows_rejects_a_metacharacter_prefix_before_starting_npm() {
         matches!(error, NpmError::UnsafeWindowsArgument("prefix")),
         "{error:?}"
     );
+}
+
+#[test]
+fn remove_with_options_rejects_version_and_ignore_scripts_follows_flags() {
+    let fake = FakeProcess::new("npm", "", "", 0);
+    let npm = Npm::with_executable(fake.executable());
+
+    let err = npm
+        .remove_with_options(
+            &package("eslint"),
+            &ActionOptions::new().with_version("1.0.0"),
+        )
+        .unwrap_err();
+    assert!(matches!(err, NpmError::UnsupportedOption(ref k) if k == "version"));
+
+    let pkg = NpmPackage::versioned("@scope/tool", "1.2.3").unwrap();
+    with_npm_retry(|| npm.install_package_with_flags(&pkg, ["--dry-run"])).unwrap();
+    let args = fake.args();
+    let dry_run_pos = args.iter().position(|a| a == "--dry-run").unwrap();
+    let ignore_pos = args.iter().position(|a| a == "--ignore-scripts").unwrap();
+    assert!(dry_run_pos < ignore_pos, "{args:?}");
 }

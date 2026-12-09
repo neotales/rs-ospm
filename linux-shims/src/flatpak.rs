@@ -97,7 +97,7 @@ impl Drop for PtrArrayGuard {
 
 /// Native `libflatpak` client loaded dynamically via `libloading`.
 pub struct Flatpak {
-    library: Library,
+    library: &'static Library,
     scope: FlatpakScope,
 }
 
@@ -116,23 +116,19 @@ impl Flatpak {
     /// The given library must be a trusted, ABI-compatible `libflatpak` with GLib/GObject symbols
     /// available in its dynamic link closure. Loading a shared library executes initializers.
     pub unsafe fn load(library: impl AsRef<Path>, scope: FlatpakScope) -> Result<Self, Error> {
-        // SAFETY: Caller vouches for the shared library.
-        let library = unsafe { Library::new(library.as_ref()) }.map_err(Error::Load)?;
+        let library = crate::pin_library(library.as_ref()).map_err(Error::Load)?;
         Ok(Self { library, scope })
     }
 
-    fn list_all(&self) -> Result<Vec<Package>, Error> {
-        self.list("", &QueryOptions::default())
-    }
-}
-
-impl List for Flatpak {
-    type Error = Error;
-
-    fn list(&self, query: &str, options: &QueryOptions) -> Result<Vec<Package>, Error> {
-        if let Some(key) = options.extra.keys().next() {
-            return Err(Error::UnsupportedOption(key.clone()));
-        }
+    fn stream_refs<F>(&self, mut visit: F) -> Result<(), Error>
+    where
+        F: FnMut(
+            &str,
+            &str,
+            Option<&str>,
+            Option<&str>,
+        ) -> std::ops::ControlFlow<Result<(), Error>>,
+    {
         // SAFETY: `libflatpak` symbols resolved once per call; returned GLib handles freed via RAII.
         unsafe {
             let new_install_sym: &[u8] = match self.scope {
@@ -198,17 +194,15 @@ impl List for Flatpak {
                 return Err(Error::Query);
             }
             if refs_ptr.is_null() {
-                return Ok(Vec::new());
+                return Ok(());
             }
             let refs = PtrArrayGuard {
                 ptr: refs_ptr,
                 unref: ptr_array_unref,
             };
 
-            let q_lower = query.trim().to_ascii_lowercase();
             let arr = &*refs.ptr;
             let count = arr.len as usize;
-            let mut packages = Vec::with_capacity(count);
             for i in 0..count {
                 let r = *arr.pdata.add(i);
                 if r.is_null() {
@@ -218,60 +212,81 @@ impl List for Flatpak {
                 if name_ptr.is_null() {
                     continue;
                 }
-                let Ok(name) = CStr::from_ptr(name_ptr).to_str().map(str::to_owned) else {
+                let Ok(name) = CStr::from_ptr(name_ptr).to_str() else {
                     continue;
                 };
-                if !q_lower.is_empty() && !name.to_ascii_lowercase().contains(&q_lower) {
-                    continue;
-                }
                 let ver_ptr = get_appdata_ver(r);
                 let branch_ptr = get_branch(r);
                 let arch_ptr = get_arch(r);
-                let version = opt_cstr(ver_ptr)
-                    .or_else(|| opt_cstr(branch_ptr))
-                    .unwrap_or_default();
-                if options.version.as_ref().is_some_and(|w| w != &version) {
-                    continue;
+                let branch = opt_cstr_ref(branch_ptr);
+                let arch = opt_cstr_ref(arch_ptr);
+                let version = opt_cstr_ref(ver_ptr).or(branch).unwrap_or("");
+                if let std::ops::ControlFlow::Break(res) = visit(name, version, branch, arch) {
+                    return res;
                 }
-                let mut metadata = BTreeMap::new();
-                if let Some(branch) = opt_cstr(branch_ptr) {
-                    metadata.insert("branch".to_owned(), branch);
-                }
-                if let Some(arch) = opt_cstr(arch_ptr) {
-                    metadata.insert("architecture".to_owned(), arch);
-                }
-                packages.push(Package {
-                    name,
-                    version,
-                    metadata,
-                });
             }
-            Ok(packages)
+            Ok(())
         }
     }
 }
 
-unsafe fn opt_cstr(ptr: *const c_char) -> Option<String> {
+impl List for Flatpak {
+    type Error = Error;
+
+    fn list(&self, query: &str, options: &QueryOptions) -> Result<Vec<Package>, Error> {
+        if let Some(key) = options.extra.keys().next() {
+            return Err(Error::UnsupportedOption(key.clone()));
+        }
+        let q_lower = query.trim().to_ascii_lowercase();
+        let mut packages = Vec::new();
+        self.stream_refs(|name, version, branch, arch| {
+            if !q_lower.is_empty() && !name.to_ascii_lowercase().contains(&q_lower) {
+                return std::ops::ControlFlow::Continue(());
+            }
+            if options.version.as_deref().is_some_and(|w| w != version) {
+                return std::ops::ControlFlow::Continue(());
+            }
+            let mut metadata = BTreeMap::new();
+            if let Some(b) = branch {
+                metadata.insert("branch".to_owned(), b.to_owned());
+            }
+            if let Some(a) = arch {
+                metadata.insert("architecture".to_owned(), a.to_owned());
+            }
+            packages.push(Package {
+                name: name.to_owned(),
+                version: version.to_owned(),
+                metadata,
+            });
+            std::ops::ControlFlow::Continue(())
+        })?;
+        Ok(packages)
+    }
+}
+
+unsafe fn opt_cstr_ref<'a>(ptr: *const c_char) -> Option<&'a str> {
     if ptr.is_null() {
         return None;
     }
     // SAFETY: Caller verified non-null NUL-terminated C string.
     let s = unsafe { CStr::from_ptr(ptr) }.to_str().ok()?.trim();
-    if s.is_empty() {
-        None
-    } else {
-        Some(s.to_owned())
-    }
+    (!s.is_empty()).then_some(s)
 }
 
 impl IsInstalled for Flatpak {
     type Error = Error;
 
     fn is_installed(&self, package: &PackageName) -> Result<bool, Error> {
-        Ok(self
-            .list(package.as_str(), &QueryOptions::default())?
-            .iter()
-            .any(|p| p.name == package.as_str()))
+        let mut found = false;
+        self.stream_refs(|name, _, _, _| {
+            if name == package.as_str() {
+                found = true;
+                std::ops::ControlFlow::Break(Ok(()))
+            } else {
+                std::ops::ControlFlow::Continue(())
+            }
+        })?;
+        Ok(found)
     }
 }
 
@@ -310,22 +325,22 @@ pub unsafe extern "C" fn neotales_ospm_flatpak_list(
         let Ok(fp) = (unsafe { Flatpak::load(library, scope) }) else {
             return -1;
         };
-        let Ok(packages) = fp.list_all() else {
-            return -1;
-        };
         let callback = callback.expect("checked above");
-        for package in packages {
-            let (Ok(name), Ok(version)) =
-                (CString::new(package.name), CString::new(package.version))
-            else {
-                return -1;
+        let res = fp.stream_refs(|name, version, _, _| {
+            let (Ok(name), Ok(version)) = (CString::new(name), CString::new(version)) else {
+                return std::ops::ControlFlow::Break(Err(Error::Query));
             };
             // SAFETY: Caller guarantees callback and context validity.
-            if unsafe { callback(context, name.as_ptr(), version.as_ptr()) } != 0 {
-                return -1;
+            let rc = unsafe { callback(context, name.as_ptr(), version.as_ptr()) };
+            if rc > 0 {
+                std::ops::ControlFlow::Break(Ok(()))
+            } else if rc < 0 {
+                std::ops::ControlFlow::Break(Err(Error::Query))
+            } else {
+                std::ops::ControlFlow::Continue(())
             }
-        }
-        0
+        });
+        if res.is_ok() { 0 } else { -1 }
     }))
     .unwrap_or(-1)
 }

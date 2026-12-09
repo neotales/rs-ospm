@@ -15,6 +15,8 @@ pub enum AptError {
     Load(libloading::Error),
     /// The library's ABI is not supported by this client.
     AbiVersion(u32),
+    /// The shim path was not valid or not absolute.
+    InvalidInput,
     /// The shim could not complete the request.
     Query,
 }
@@ -24,15 +26,23 @@ impl fmt::Display for AptError {
         match self {
             Self::Load(e) => write!(f, "APT shim: {e}"),
             Self::AbiVersion(v) => write!(f, "unsupported APT shim ABI version {v}"),
+            Self::InvalidInput => f.write_str("APT shim path must be absolute"),
             Self::Query => f.write_str("APT native query failed"),
         }
     }
 }
-impl std::error::Error for AptError {}
+impl std::error::Error for AptError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Load(e) => Some(e),
+            Self::AbiVersion(_) | Self::InvalidInput | Self::Query => None,
+        }
+    }
+}
 
 /// A loaded APT native shim.
 pub struct Apt {
-    library: Library,
+    _library: &'static Library,
     query: unsafe extern "C" fn(*const c_char) -> i32,
 }
 
@@ -43,15 +53,18 @@ impl fmt::Debug for Apt {
 }
 
 impl Apt {
-    /// Loads the shim from an explicit path.
+    /// Loads the shim from an explicit absolute path.
     ///
     /// # Safety
     /// The library must be a trusted, compatible implementation of the
     /// neotales APT ABI; loading a library executes its initializers. All
     /// libapt-pkg access in the process must be serialized by the caller.
     pub unsafe fn load(path: impl AsRef<Path>) -> Result<Self, AptError> {
-        // SAFETY: The caller is responsible for trusting the library.
-        let library = unsafe { Library::new(path.as_ref()) }.map_err(AptError::Load)?;
+        let path = path.as_ref();
+        if !path.is_absolute() {
+            return Err(AptError::InvalidInput);
+        }
+        let library = crate::pin_library(path).map_err(AptError::Load)?;
         // SAFETY: The caller promises the library implements this ABI.
         let version = unsafe {
             *library
@@ -71,7 +84,10 @@ impl Apt {
                 )
                 .map_err(AptError::Load)?
         };
-        Ok(Self { library, query })
+        Ok(Self {
+            _library: library,
+            query,
+        })
     }
 }
 
@@ -80,8 +96,6 @@ impl IsInstalled for Apt {
 
     fn is_installed(&self, package: &PackageName) -> Result<bool, Self::Error> {
         let name = CString::new(package.as_str()).map_err(|_| AptError::Query)?;
-        // Keep the shared library loaded for the entire call.
-        let _keep_loaded = &self.library;
         // SAFETY: The ABI was checked at load and name is a valid C string.
         match unsafe { (self.query)(name.as_ptr()) } {
             0 => Ok(false),

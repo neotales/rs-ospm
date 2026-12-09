@@ -174,12 +174,10 @@ fn parse(input: &str) -> Option<Version> {
 /// matching Aqua. A malformed constraint is an error so that a broken recipe is
 /// reported rather than treated as a version mismatch.
 pub(crate) fn satisfies(version: &str, constraint: &str) -> Result<bool, ()> {
-    let Some(version) = parse(version) else {
-        return Ok(false);
-    };
     if constraint.trim().is_empty() {
         return Err(());
     }
+    let mut parsed_clauses = Vec::new();
     for part in constraint.split(',') {
         let part = part.trim();
         let (operator, rest) = if let Some(rest) = part.strip_prefix(">=") {
@@ -204,6 +202,12 @@ pub(crate) fn satisfies(version: &str, constraint: &str) -> Result<bool, ()> {
         let Some(constraint_version) = parse(rest) else {
             return Err(());
         };
+        parsed_clauses.push((operator, constraint_version));
+    }
+    let Some(version) = parse(version) else {
+        return Ok(false);
+    };
+    for (operator, constraint_version) in parsed_clauses {
         let order = version.compare(&constraint_version);
         let holds = match operator {
             ">=" => prerelease_check(&version, &constraint_version) && order.is_ge(),
@@ -302,5 +306,11 @@ mod tests {
         assert_eq!(satisfies("2.0.0a2", ">= 2.0.0a2, <= 2.0.0-b1"), Ok(true));
         assert_eq!(satisfies("1.2.0b3", "= 1.2.0b3"), Ok(true));
         assert_eq!(satisfies("1.2.0b3", "< 1.2.0"), Ok(false));
+    }
+
+    #[test]
+    fn rejects_invalid_constraint_on_unparseable_version() {
+        assert_eq!(satisfies("latest", "not a constraint"), Err(()));
+        assert_eq!(satisfies("latest", ">= 1.0.0, bad"), Err(()));
     }
 }

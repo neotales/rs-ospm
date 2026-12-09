@@ -11,7 +11,7 @@ use neotales_ospm_core::{
     Update,
 };
 
-use crate::exec_err_to_io;
+use crate::{bound_capture, bound_status, exec_err_to_io, validate_cli_flags};
 
 /// Failure while invoking Chocolatey.
 #[derive(Debug)]
@@ -20,6 +20,8 @@ pub enum ChocolateyError {
     Io(std::io::Error),
     /// Empty, flag-like, or metacharacter-containing query.
     InvalidQuery,
+    /// Empty or unsafe explicit version string.
+    InvalidVersion,
     /// Unsupported `QueryOptions::extra` key.
     UnsupportedOption(String),
     /// Chocolatey returned an unsuccessful exit status.
@@ -36,6 +38,7 @@ impl fmt::Display for ChocolateyError {
         match self {
             Self::Io(err) => write!(f, "choco process: {err}"),
             Self::InvalidQuery => f.write_str("invalid, empty, flag-like, or unsafe choco query"),
+            Self::InvalidVersion => f.write_str("invalid choco package version"),
             Self::UnsupportedOption(key) => write!(f, "unsupported choco query option: {key}"),
             Self::CommandFailed { status, stderr } => write!(
                 f,
@@ -50,7 +53,10 @@ impl Error for ChocolateyError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Io(err) => Some(err),
-            Self::InvalidQuery | Self::UnsupportedOption(_) | Self::CommandFailed { .. } => None,
+            Self::InvalidQuery
+            | Self::InvalidVersion
+            | Self::UnsupportedOption(_)
+            | Self::CommandFailed { .. } => None,
         }
     }
 }
@@ -105,15 +111,21 @@ impl Chocolatey {
         options: &ActionOptions,
     ) -> Result<(), ChocolateyError> {
         reject_action_extra(options)?;
+        validate_flags(&options.flags)?;
         let mut cmd = self.command().arg(verb).arg(package.as_str());
         if self.assume_yes {
             cmd = cmd.arg("-y");
         }
-        cmd = cmd
-            .args(&options.flags)
-            .stdin(Stdio::inherit())
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::piped());
+        if let Some(version) = &options.version {
+            validate_version(version)?;
+            cmd = cmd.args(["--version", version]);
+        }
+        cmd = bound_status(
+            cmd.args(&options.flags)
+                .stdin(Stdio::inherit())
+                .stdout(Stdio::inherit())
+                .stderr(Stdio::piped()),
+        );
         check(
             cmd.exec()
                 .map_err(|err| ChocolateyError::Io(exec_err_to_io(err)))?,
@@ -121,11 +133,8 @@ impl Chocolatey {
     }
 
     fn text_output(&self, args: &[&str], flags: &[String]) -> Result<String, ChocolateyError> {
-        let output = self
-            .command()
-            .args(args)
-            .args(flags)
-            .stdin(Stdio::null())
+        validate_flags(flags)?;
+        let output = bound_capture(self.command().args(args).args(flags).stdin(Stdio::null()))
             .output()
             .map_err(|err| ChocolateyError::Io(exec_err_to_io(err)))?;
         check_capture(output)
@@ -175,6 +184,9 @@ impl List for Chocolatey {
     fn list(&self, query: &str, options: &QueryOptions) -> Result<Vec<Package>, Self::Error> {
         reject_extra(options)?;
         validate_query(query, true)?;
+        if let Some(ver) = &options.version {
+            validate_version(ver)?;
+        }
         let mut args = vec!["list", "-r"];
         if !query.is_empty() {
             args.push(query);
@@ -205,6 +217,9 @@ impl Search for Chocolatey {
     fn search(&self, query: &str, options: &QueryOptions) -> Result<Vec<Package>, Self::Error> {
         reject_extra(options)?;
         validate_query(query, false)?;
+        if let Some(ver) = &options.version {
+            validate_version(ver)?;
+        }
         let stdout = self.text_output(&["search", "-r", query], &options.flags)?;
         Ok(parse_pipe_delimited(
             &stdout,
@@ -212,6 +227,26 @@ impl Search for Chocolatey {
             options.version.as_deref(),
         ))
     }
+}
+
+fn validate_flags(flags: &[String]) -> Result<(), ChocolateyError> {
+    if !validate_cli_flags(flags, true) {
+        return Err(ChocolateyError::InvalidQuery);
+    }
+    Ok(())
+}
+
+fn validate_version(version: &str) -> Result<(), ChocolateyError> {
+    if version.trim().is_empty()
+        || version.len() > 128
+        || version.starts_with('-')
+        || version
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || "&|<>^%!\"`".contains(c))
+    {
+        return Err(ChocolateyError::InvalidVersion);
+    }
+    Ok(())
 }
 
 fn reject_extra(options: &QueryOptions) -> Result<(), ChocolateyError> {
@@ -240,7 +275,7 @@ fn validate_query(query: &str, allow_empty: bool) -> Result<(), ChocolateyError>
         || query.starts_with('-')
         || query
             .chars()
-            .any(|c| c == '\0' || c.is_control() || "&|^%<>\"`;$".contains(c))
+            .any(|c| c == '\0' || c.is_control() || "&|^%<>\"`;$!".contains(c))
     {
         return Err(ChocolateyError::InvalidQuery);
     }

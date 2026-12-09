@@ -57,7 +57,6 @@ fn loads_and_calls_a_compatible_library() {
         apt.is_installed(&PackageName::new("error").unwrap()),
         Err(AptError::Query)
     ));
-    drop(apt);
     fs::remove_file(library).unwrap();
     fs::remove_file(source).unwrap();
     fs::remove_dir(dir).unwrap();

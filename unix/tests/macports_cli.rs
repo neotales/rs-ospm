@@ -106,4 +106,12 @@ fn macports_operations_and_queries() {
     );
     assert_eq!(hits[0].name, "ripgrep");
     assert_eq!(hits[0].version, "14.1.0");
+    assert_eq!(hits[0].metadata["categories"], "sysutils");
+    assert_eq!(hits[0].metadata["description"], "Fast search tool");
+
+    let all_pseudo = PackageName::new("all").unwrap();
+    assert!(matches!(
+        mp.remove(&all_pseudo),
+        Err(MacPortsError::InvalidQuery)
+    ));
 }

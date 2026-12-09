@@ -137,6 +137,7 @@ mod win {
     use std::ptr::{null, null_mut};
 
     use libloading::Library;
+    use libloading::os::windows::{LOAD_LIBRARY_SEARCH_SYSTEM32, Library as WinLibrary};
 
     use super::{Guid, IID_IINSPECTABLE, WingetComError};
 
@@ -159,6 +160,65 @@ mod win {
     type WindowsGetStringRawBufferFn =
         unsafe extern "system" fn(*mut c_void, *mut u32) -> *const u16;
     type WindowsDeleteStringFn = unsafe extern "system" fn(*mut c_void) -> i32;
+
+    struct CoInitGuard {
+        uninit: CoUninitializeFn,
+        active: bool,
+    }
+
+    impl CoInitGuard {
+        fn disarm(&mut self) -> bool {
+            std::mem::replace(&mut self.active, false)
+        }
+    }
+
+    impl Drop for CoInitGuard {
+        fn drop(&mut self) {
+            if self.active {
+                // SAFETY: Balancing successful `CoInitializeEx` on this thread.
+                unsafe { (self.uninit)() };
+            }
+        }
+    }
+
+    struct HStringGuard {
+        handle: *mut c_void,
+        delete: WindowsDeleteStringFn,
+    }
+
+    impl Drop for HStringGuard {
+        fn drop(&mut self) {
+            if !self.handle.is_null() {
+                // SAFETY: Valid `HSTRING` allocated by `IInspectable::GetRuntimeClassName`.
+                unsafe {
+                    let _ = (self.delete)(self.handle);
+                }
+            }
+        }
+    }
+
+    struct CoTaskMemGuard<'a> {
+        ptr: *mut c_void,
+        ole32: &'a Library,
+    }
+
+    impl Drop for CoTaskMemGuard<'_> {
+        fn drop(&mut self) {
+            if !self.ptr.is_null()
+                && let Ok(free) = unsafe { self.ole32.get::<CoTaskMemFreeFn>(b"CoTaskMemFree\0") }
+            {
+                // SAFETY: Pointer allocated by `CoTaskMemAlloc` from `GetIids`.
+                unsafe { free(self.ptr) };
+            }
+        }
+    }
+
+    fn load_system_dll(name: &str) -> Result<Library, WingetComError> {
+        // SAFETY: Restricts DLL search strictly to `%SystemRoot%\System32`.
+        unsafe { WinLibrary::load_with_flags(name, LOAD_LIBRARY_SEARCH_SYSTEM32) }
+            .map(Library::from)
+            .map_err(|e| WingetComError::Load(e.to_string()))
+    }
 
     #[repr(C)]
     struct InspectableVtbl {
@@ -201,11 +261,8 @@ mod win {
 
         /// Connects to an explicit WinGet `PackageManager` COM CLSID via `CoCreateInstance`.
         pub fn connect_with_clsid(clsid: Guid) -> Result<Self, WingetComError> {
-            // SAFETY: Loading standard system DLLs `ole32.dll` and `combase.dll`.
-            let ole32 = unsafe { Library::new("ole32.dll") }
-                .map_err(|e| WingetComError::Load(e.to_string()))?;
-            let combase = unsafe { Library::new("combase.dll") }
-                .map_err(|e| WingetComError::Load(e.to_string()))?;
+            let ole32 = load_system_dll("ole32.dll")?;
+            let combase = load_system_dll("combase.dll")?;
 
             // SAFETY: Standard Win32 COM entry points in `ole32.dll`.
             let (co_init, co_uninit, co_create) = unsafe {
@@ -229,6 +286,10 @@ mod win {
                 RPC_E_CHANGED_MODE => false,
                 err => return Err(WingetComError::from_hresult(err)),
             };
+            let mut co_guard = CoInitGuard {
+                uninit: co_uninit,
+                active: should_uninit,
+            };
 
             let mut obj: *mut c_void = null_mut();
             // SAFETY: Calling `CoCreateInstance` with valid GUID pointers and out-pointer.
@@ -242,12 +303,9 @@ mod win {
                 )
             };
             if hr < 0 || obj.is_null() {
-                if should_uninit {
-                    // SAFETY: Balancing successful `CoInitializeEx`.
-                    unsafe { co_uninit() };
-                }
                 return Err(WingetComError::from_hresult(hr));
             }
+            let should_uninit = co_guard.disarm();
 
             Ok(Self {
                 clsid,
@@ -267,6 +325,14 @@ mod win {
         pub fn runtime_class_name(&self) -> Result<String, WingetComError> {
             // SAFETY: `self.inspectable` is a live `IInspectable` COM pointer for `&self`.
             unsafe {
+                let raw_buf = *self
+                    .combase
+                    .get::<WindowsGetStringRawBufferFn>(b"WindowsGetStringRawBuffer\0")
+                    .map_err(|e| WingetComError::Load(e.to_string()))?;
+                let del_str = *self
+                    .combase
+                    .get::<WindowsDeleteStringFn>(b"WindowsDeleteString\0")
+                    .map_err(|e| WingetComError::Load(e.to_string()))?;
                 let vtbl = &*(*(self.inspectable.cast::<*const InspectableVtbl>()));
                 let mut hstring: *mut c_void = null_mut();
                 let hr = (vtbl.get_runtime_class_name)(self.inspectable, &mut hstring);
@@ -276,24 +342,19 @@ mod win {
                 if hstring.is_null() {
                     return Ok(String::new());
                 }
-                let raw_buf = *self
-                    .combase
-                    .get::<WindowsGetStringRawBufferFn>(b"WindowsGetStringRawBuffer\0")
-                    .map_err(|e| WingetComError::Load(e.to_string()))?;
-                let del_str = *self
-                    .combase
-                    .get::<WindowsDeleteStringFn>(b"WindowsDeleteString\0")
-                    .map_err(|e| WingetComError::Load(e.to_string()))?;
+                let _guard = HStringGuard {
+                    handle: hstring,
+                    delete: del_str,
+                };
                 let mut len: u32 = 0;
                 let ptr = raw_buf(hstring, &mut len);
-                let slice = if ptr.is_null() || len == 0 {
+                let slice_len = usize::try_from(len).map_err(|_| WingetComError::InvalidOutput)?;
+                let slice = if ptr.is_null() || slice_len == 0 {
                     &[]
                 } else {
-                    std::slice::from_raw_parts(ptr, len as usize)
+                    std::slice::from_raw_parts(ptr, slice_len)
                 };
-                let decoded = String::from_utf16(slice).map_err(|_| WingetComError::InvalidOutput);
-                let _ = del_str(hstring);
-                decoded
+                String::from_utf16(slice).map_err(|_| WingetComError::InvalidOutput)
             }
         }
 
@@ -308,16 +369,17 @@ mod win {
                 if hr < 0 {
                     return Err(WingetComError::from_hresult(hr));
                 }
-                let out = if ptr.is_null() || count == 0 {
+                let _guard = CoTaskMemGuard {
+                    ptr: ptr.cast(),
+                    ole32: &self.ole32,
+                };
+                let slice_len =
+                    usize::try_from(count).map_err(|_| WingetComError::InvalidOutput)?;
+                let out = if ptr.is_null() || slice_len == 0 {
                     Vec::new()
                 } else {
-                    std::slice::from_raw_parts(ptr, count as usize).to_vec()
+                    std::slice::from_raw_parts(ptr, slice_len).to_vec()
                 };
-                if !ptr.is_null()
-                    && let Ok(free) = self.ole32.get::<CoTaskMemFreeFn>(b"CoTaskMemFree\0")
-                {
-                    free(ptr.cast());
-                }
                 Ok(out)
             }
         }
@@ -351,7 +413,7 @@ mod non_win {
     /// Stub native handle on non-Windows targets; [`WingetNative::connect`] returns
     /// [`WingetComError::UnsupportedPlatform`].
     #[derive(Debug)]
-    pub struct WingetNative;
+    pub struct WingetNative(std::marker::PhantomData<*const ()>);
 
     impl WingetNative {
         /// Connects to the production WinGet COM server (Windows-only).

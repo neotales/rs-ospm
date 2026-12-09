@@ -6,14 +6,14 @@
 //! existing executables; the crate README lists the rules Cargo applies.
 use std::error::Error;
 use std::path::{Path, PathBuf};
-use std::process::{ExitStatus, Stdio};
+use std::process::ExitStatus;
 
 use neotales_exec::{Command, Output};
 use neotales_ospm_core::{
     ActionOptions, Install, IsInstalled, List, Package, PackageName, QueryOptions, Remove, Search,
 };
 
-use crate::exec_err_to_io;
+use crate::{bound_capture, bound_status, sanitize_stderr, validate_cli_flags_str};
 
 /// Failure while invoking Cargo.
 #[derive(Debug)]
@@ -139,11 +139,17 @@ impl Cargo {
         Command::new(&self.executable)
     }
 
-    fn with_root(&self, command: Command) -> Command {
+    fn with_root(&self, command: Command) -> Result<Command, CargoError> {
         if let Some(root) = &self.install_root {
-            command.arg("--root").arg(root)
+            if root.as_os_str().is_empty() {
+                return Err(CargoError::InvalidOption {
+                    key: "install_root".into(),
+                    expected: "a non-empty path",
+                });
+            }
+            Ok(command.arg("--root").arg(root))
         } else {
-            command
+            Ok(command)
         }
     }
 
@@ -156,10 +162,21 @@ impl Cargo {
         if let Some(key) = options.extra.keys().next() {
             return Err(CargoError::UnsupportedOption(key.clone()));
         }
-        let mut command = self.with_root(self.command().arg(action));
-        if action == "install"
-            && let Some(version) = &options.version
-        {
+        validate_cli_flags_str(&options.flags).map_err(|expected| CargoError::InvalidOption {
+            key: "flags".into(),
+            expected,
+        })?;
+        let mut command = self.with_root(self.command().arg(action))?;
+        if let Some(version) = &options.version {
+            if action != "install" {
+                return Err(CargoError::UnsupportedOption("version".into()));
+            }
+            if !valid_version_arg(version) {
+                return Err(CargoError::InvalidOption {
+                    key: "version".into(),
+                    expected: "a non-empty version without leading `-` or control characters",
+                });
+            }
             command = command.args(["--version", version]);
         }
         command = command.args(&options.flags).arg("--").arg(package.as_str());
@@ -167,20 +184,22 @@ impl Cargo {
     }
 
     fn execute(&self, command: Command) -> Result<(), CargoError> {
-        check(
-            command
-                .stdin(Stdio::inherit())
-                .stdout(Stdio::inherit())
-                .stderr(Stdio::piped())
-                .exec()
-                .map_err(|err| CargoError::Io(exec_err_to_io(err)))?,
-        )
+        let output = bound_status(command).map_err(CargoError::Io)?;
+        if output.status.success() {
+            Ok(())
+        } else {
+            Err(CargoError::CommandFailed {
+                status: output.status,
+                stderr: sanitize_stderr(&output.stderr),
+            })
+        }
     }
 
-    fn list_command(&self) -> Command {
-        self.with_root(self.command().args(["install", "--list"]))
+    fn list_command(&self) -> Result<Command, CargoError> {
+        Ok(self
+            .with_root(self.command().args(["install", "--list"]))?
             // Parsing below expects one record per crate, without colour escapes.
-            .env("CARGO_TERM_COLOR", "never")
+            .env("CARGO_TERM_COLOR", "never"))
     }
 }
 
@@ -216,7 +235,11 @@ impl List for Cargo {
         if query.contains('\0') {
             return Err(CargoError::InvalidQuery);
         }
-        let output = text_output(self.list_command().args(&options.flags))?;
+        validate_cli_flags_str(&options.flags).map_err(|expected| CargoError::InvalidOption {
+            key: "flags".into(),
+            expected,
+        })?;
+        let output = text_output(self.list_command()?.args(&options.flags))?;
         let mut packages = parse_installed(&output)?;
         packages.retain(|package| {
             package.name.contains(query)
@@ -255,6 +278,10 @@ impl Search for Cargo {
         if query.is_empty() || query.contains('\0') {
             return Err(CargoError::InvalidQuery);
         }
+        validate_cli_flags_str(&options.flags).map_err(|expected| CargoError::InvalidOption {
+            key: "flags".into(),
+            expected,
+        })?;
         let mut command = self.command().arg("search");
         if let Some(limit) = limit {
             command = command.arg("--limit").arg(limit.to_string());
@@ -273,25 +300,21 @@ impl Search for Cargo {
     }
 }
 
-fn check(output: Output) -> Result<(), CargoError> {
-    if output.status.success() {
-        Ok(())
-    } else {
-        Err(CargoError::CommandFailed {
-            status: output.status,
-            stderr: output.stderr,
-        })
-    }
+fn valid_version_arg(version: &str) -> bool {
+    !version.is_empty()
+        && !version.starts_with('-')
+        && !version
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control() || ch == '\0')
+        && crate::windows_argument_is_safe(version)
 }
 
 fn text_output(command: Command) -> Result<String, CargoError> {
-    let output = command
-        .output()
-        .map_err(|err| CargoError::Io(exec_err_to_io(err)))?;
+    let output: Output = bound_capture(command).map_err(CargoError::Io)?;
     if !output.status.success() {
         return Err(CargoError::CommandFailed {
             status: output.status,
-            stderr: output.stderr,
+            stderr: sanitize_stderr(&output.stderr),
         });
     }
     String::from_utf8(output.stdout).map_err(|_| CargoError::InvalidOutput)

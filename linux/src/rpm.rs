@@ -37,11 +37,20 @@ impl fmt::Display for Error {
     }
 }
 
-impl std::error::Error for Error {}
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Load(e) => Some(e),
+            Self::Version(_) | Self::InvalidInput | Self::Query | Self::UnsupportedOption(_) => {
+                None
+            }
+        }
+    }
+}
 
 /// Native RPM client backed by a dynamically loaded `rpm-shim` shared library.
 pub struct Rpm {
-    library: Library,
+    _library: &'static Library,
     enumerate: Enumerate,
     librpm: CString,
 }
@@ -59,24 +68,30 @@ impl Rpm {
     /// Both libraries must be trusted and implement their documented ABIs.
     /// Loading shared libraries can execute arbitrary initialization code.
     pub unsafe fn load(shim: impl AsRef<Path>, librpm: &str) -> Result<Self, Error> {
+        let shim = shim.as_ref();
+        if !shim.is_absolute() {
+            return Err(Error::InvalidInput);
+        }
         let librpm = CString::new(librpm).map_err(|_| Error::InvalidInput)?;
-        // SAFETY: Caller accepts the library loading contract.
-        let library = unsafe { Library::new(shim.as_ref()) }.map_err(Error::Load)?;
-        // SAFETY: Caller promises the shim provides these ABI symbols.
-        let (version, enumerate) = unsafe {
-            let version = *library
+        let library = crate::pin_library(shim).map_err(Error::Load)?;
+        // SAFETY: Caller promises the shim provides the ABI version symbol.
+        let version = unsafe {
+            let version_fn = *library
                 .get::<unsafe extern "C" fn() -> u32>(b"neotales_ospm_rpm_abi_version\0")
                 .map_err(Error::Load)?;
-            let enumerate = *library
-                .get::<Enumerate>(b"neotales_ospm_rpm_list\0")
-                .map_err(Error::Load)?;
-            (version(), enumerate)
+            version_fn()
         };
         if version != 1 {
             return Err(Error::Version(version));
         }
+        // SAFETY: ABI version 1 verified above.
+        let enumerate = unsafe {
+            *library
+                .get::<Enumerate>(b"neotales_ospm_rpm_list\0")
+                .map_err(Error::Load)?
+        };
         Ok(Self {
-            library,
+            _library: library,
             enumerate,
             librpm,
         })
@@ -121,7 +136,6 @@ impl List for Rpm {
             return Err(Error::UnsupportedOption(key.clone()));
         }
         let mut packages: Vec<Package> = Vec::new();
-        let _keep_loaded = &self.library;
         // SAFETY: Shim validated at `Rpm::load`; `packages` outlives this call.
         let status = unsafe {
             (self.enumerate)(

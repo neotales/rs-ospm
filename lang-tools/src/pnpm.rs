@@ -13,12 +13,14 @@ use std::error::Error;
 use std::ffi::OsStr;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::process::{ExitStatus, Stdio};
+use std::process::ExitStatus;
 
 use neotales_exec::Command;
 use serde_json::Value;
 
-use crate::exec_err_to_io;
+use crate::{
+    bound_capture, bound_status, sanitize_stderr, validate_cli_flags_os, windows_argument_is_safe,
+};
 
 /// A pnpm executable invoked as an external process.
 ///
@@ -93,7 +95,9 @@ impl Pnpm {
     /// caller. This method does not execute the command.
     pub fn project_command(&self) -> Command {
         let mut command = self.command();
-        if let Some(directory) = &self.project_directory {
+        if let Some(directory) = &self.project_directory
+            && !directory.as_os_str().is_empty()
+        {
             command = command.current_dir(directory);
         }
         command
@@ -114,10 +118,9 @@ impl Pnpm {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
-        let mut command = self.command().args(["add", "--global"]);
-        command = with_exactness(command, package)
-            .args(flags)
-            .arg(package.argument());
+        let flags = collect_valid_flags(flags)?;
+        let mut command = self.command().arg("add").args(&flags).arg("--global");
+        command = with_exactness(command, package).arg(package.argument());
         run(command)
     }
 
@@ -136,10 +139,12 @@ impl Pnpm {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
+        let flags = collect_valid_flags(flags)?;
         let command = self
             .command()
-            .args(["remove", "--global"])
-            .args(flags)
+            .arg("remove")
+            .args(&flags)
+            .arg("--global")
             .arg(package.as_str());
         run(command)
     }
@@ -179,13 +184,12 @@ impl Pnpm {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
-        let mut command = self.project_command().arg("add");
+        let flags = collect_valid_flags(flags)?;
+        let mut command = self.project_command().arg("add").args(&flags);
         if let Some(flag) = section.flag() {
             command = command.arg(flag);
         }
-        command = with_exactness(command, package)
-            .args(flags)
-            .arg(package.argument());
+        command = with_exactness(command, package).arg(package.argument());
         run(command)
     }
 
@@ -204,10 +208,11 @@ impl Pnpm {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
+        let flags = collect_valid_flags(flags)?;
         let command = self
             .project_command()
             .arg("remove")
-            .args(flags)
+            .args(&flags)
             .arg(package.as_str());
         run(command)
     }
@@ -223,10 +228,12 @@ impl Pnpm {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
+        let flags = collect_valid_flags(flags)?;
         let command = self
             .project_command()
-            .args(["install", "--ignore-workspace"])
-            .args(flags);
+            .arg("install")
+            .args(&flags)
+            .arg("--ignore-workspace");
         run(command)
     }
 
@@ -252,7 +259,10 @@ impl Pnpm {
         query: &str,
         options: &SearchOptions,
     ) -> Result<Vec<SearchResult>, PnpmError> {
-        if query.trim().is_empty() || query.contains('\0') {
+        if query.trim().is_empty()
+            || query.chars().any(|ch| ch.is_control() || ch == '\0')
+            || !windows_argument_is_safe(query)
+        {
             return Err(PnpmError::InvalidQuery);
         }
         let mut command = self.command().args(["search", "--json"]);
@@ -269,6 +279,20 @@ impl Pnpm {
     }
 }
 
+fn collect_valid_flags<I, S>(flags: I) -> Result<Vec<std::ffi::OsString>, PnpmError>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    let flags: Vec<std::ffi::OsString> = flags
+        .into_iter()
+        .map(|s| s.as_ref().to_os_string())
+        .collect();
+    validate_cli_flags_os(&flags)
+        .map_err(|msg| PnpmError::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, msg)))?;
+    Ok(flags)
+}
+
 fn with_exactness(command: Command, package: &PackageSpec) -> Command {
     if package.version().is_some() {
         command.arg("--save-exact")
@@ -278,20 +302,12 @@ fn with_exactness(command: Command, package: &PackageSpec) -> Command {
 }
 
 fn run(command: Command) -> Result<(), PnpmError> {
-    let output = command
-        .stdin(Stdio::null())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::piped())
-        .exec()
-        .map_err(|err| PnpmError::Io(exec_err_to_io(err)))?;
+    let output = bound_status(command).map_err(PnpmError::Io)?;
     check_status(output.status, output.stderr)
 }
 
 fn run_json(command: Command) -> Result<Value, PnpmError> {
-    let output = command
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|err| PnpmError::Io(exec_err_to_io(err)))?;
+    let output = bound_capture(command).map_err(PnpmError::Io)?;
     check_status(output.status, output.stderr)?;
     serde_json::from_slice(&output.stdout).map_err(|_| PnpmError::InvalidOutput)
 }
@@ -300,7 +316,10 @@ fn check_status(status: ExitStatus, stderr: Vec<u8>) -> Result<(), PnpmError> {
     if status.success() {
         Ok(())
     } else {
-        Err(PnpmError::Exit { status, stderr })
+        Err(PnpmError::Exit {
+            status,
+            stderr: sanitize_stderr(&stderr),
+        })
     }
 }
 

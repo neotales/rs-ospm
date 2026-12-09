@@ -11,6 +11,29 @@ pub mod freebsd_ports;
 #[cfg(feature = "macports-cli")]
 pub mod macports_cli;
 
+pub(crate) const MAX_CLI_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const CLI_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+
+#[allow(dead_code)]
+pub(crate) fn bound_capture(cmd: neotales_exec::Command) -> neotales_exec::Command {
+    cmd.max_output_bytes(MAX_CLI_OUTPUT_BYTES)
+        .fail_on_output_limit(true)
+        .timeout(CLI_TIMEOUT)
+}
+
+#[allow(dead_code)]
+pub(crate) fn bound_status(cmd: neotales_exec::Command) -> neotales_exec::Command {
+    cmd.max_output_bytes(MAX_CLI_OUTPUT_BYTES)
+        .timeout(CLI_TIMEOUT)
+}
+
+#[allow(dead_code)]
+pub(crate) fn validate_cli_flags(flags: &[String]) -> bool {
+    flags.iter().all(|flag| {
+        !flag.is_empty() && flag.len() <= 512 && !flag.chars().any(|c| c == '\0' || c.is_control())
+    })
+}
+
 #[allow(dead_code)]
 pub(crate) fn exec_err_to_io(err: neotales_exec::Error) -> std::io::Error {
     match err {

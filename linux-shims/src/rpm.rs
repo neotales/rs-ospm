@@ -56,7 +56,7 @@ impl std::error::Error for Error {}
 
 /// Native `librpm` client loaded dynamically via `libloading`.
 pub struct Rpm {
-    library: Library,
+    library: &'static Library,
 }
 
 impl fmt::Debug for Rpm {
@@ -105,33 +105,30 @@ impl Rpm {
     /// library can execute arbitrary initialization code, and `rpmReadConfigFiles`
     /// initializes global process RPM configuration.
     pub unsafe fn load(library: impl AsRef<Path>) -> Result<Self, Error> {
-        // SAFETY: Caller vouches for the shared library.
-        let library = unsafe { Library::new(library.as_ref()) }.map_err(Error::Load)?;
+        use std::sync::OnceLock;
+        static CONFIG_INIT: OnceLock<Result<(), c_int>> = OnceLock::new();
+
+        let library = crate::pin_library(library.as_ref()).map_err(Error::Load)?;
         // SAFETY: Caller vouches this library implements `rpmReadConfigFiles`.
-        unsafe {
-            let read_cfg = *library
+        let read_cfg = unsafe {
+            *library
                 .get::<RpmReadConfigFiles>(b"rpmReadConfigFiles\0")
-                .map_err(Error::Load)?;
-            let rc = read_cfg(null(), null());
-            if rc != 0 {
-                return Err(Error::Config(rc));
-            }
+                .map_err(Error::Load)?
+        };
+        if let Err(rc) = CONFIG_INIT.get_or_init(|| {
+            // SAFETY: Initializes global `librpm` configuration once in the process.
+            let rc = unsafe { read_cfg(null(), null()) };
+            if rc == 0 { Ok(()) } else { Err(rc) }
+        }) {
+            return Err(Error::Config(*rc));
         }
         Ok(Self { library })
     }
 
-    fn list_all(&self) -> Result<Vec<Package>, Error> {
-        self.list("", &QueryOptions::default())
-    }
-}
-
-impl List for Rpm {
-    type Error = Error;
-
-    fn list(&self, query: &str, options: &QueryOptions) -> Result<Vec<Package>, Error> {
-        if let Some(key) = options.extra.keys().next() {
-            return Err(Error::UnsupportedOption(key.clone()));
-        }
+    fn stream_packages<F>(&self, mut visit: F) -> Result<(), Error>
+    where
+        F: FnMut(&str, &str, Option<&str>) -> std::ops::ControlFlow<Result<(), Error>>,
+    {
         // SAFETY: Trusted `librpm` loaded in `Rpm::load`, all pointers guarded by RAII `Drop`.
         unsafe {
             let ts_create = *self
@@ -170,15 +167,13 @@ impl List for Rpm {
 
             let iter_ptr = init_iter(ts.ptr, RPMDBI_PACKAGES, null(), 0);
             if iter_ptr.is_null() {
-                return Ok(Vec::new());
+                return Ok(());
             }
             let iter = DbIter {
                 ptr: iter_ptr,
                 free: free_iter,
             };
 
-            let q_lower = query.trim().to_ascii_lowercase();
-            let mut packages = Vec::new();
             loop {
                 let hdr = next_iter(iter.ptr);
                 if hdr.is_null() {
@@ -188,48 +183,68 @@ impl List for Rpm {
                 if name_ptr.is_null() {
                     continue;
                 }
-                let Ok(name) = CStr::from_ptr(name_ptr).to_str().map(str::to_owned) else {
+                let Ok(name) = CStr::from_ptr(name_ptr).to_str() else {
                     continue;
                 };
-                if !q_lower.is_empty() && !name.to_ascii_lowercase().contains(&q_lower) {
-                    continue;
-                }
                 let ver_ptr = get_str(hdr, RPMTAG_VERSION);
                 let rel_ptr = get_str(hdr, RPMTAG_RELEASE);
                 let ver = if ver_ptr.is_null() {
-                    String::new()
+                    std::borrow::Cow::Borrowed("")
                 } else {
-                    CStr::from_ptr(ver_ptr).to_string_lossy().into_owned()
+                    CStr::from_ptr(ver_ptr).to_string_lossy()
                 };
                 let rel = if rel_ptr.is_null() {
-                    String::new()
+                    std::borrow::Cow::Borrowed("")
                 } else {
-                    CStr::from_ptr(rel_ptr).to_string_lossy().into_owned()
+                    CStr::from_ptr(rel_ptr).to_string_lossy()
                 };
-                let version = if rel.is_empty() {
+                let version: std::borrow::Cow<'_, str> = if rel.is_empty() {
                     ver
                 } else {
-                    format!("{ver}-{rel}")
+                    std::borrow::Cow::Owned(format!("{ver}-{rel}"))
                 };
-                if options.version.as_ref().is_some_and(|w| w != &version) {
-                    continue;
-                }
-                let mut metadata = BTreeMap::new();
                 let arch_ptr = get_str(hdr, RPMTAG_ARCH);
-                if !arch_ptr.is_null()
-                    && let Ok(arch) = CStr::from_ptr(arch_ptr).to_str()
-                    && !arch.is_empty()
-                {
-                    metadata.insert("architecture".to_owned(), arch.to_owned());
+                let arch = (!arch_ptr.is_null())
+                    .then(|| CStr::from_ptr(arch_ptr).to_str().ok())
+                    .flatten()
+                    .filter(|s| !s.is_empty());
+                if let std::ops::ControlFlow::Break(res) = visit(name, &version, arch) {
+                    return res;
                 }
-                packages.push(Package {
-                    name,
-                    version,
-                    metadata,
-                });
             }
-            Ok(packages)
+            Ok(())
         }
+    }
+}
+
+impl List for Rpm {
+    type Error = Error;
+
+    fn list(&self, query: &str, options: &QueryOptions) -> Result<Vec<Package>, Error> {
+        if let Some(key) = options.extra.keys().next() {
+            return Err(Error::UnsupportedOption(key.clone()));
+        }
+        let q_lower = query.trim().to_ascii_lowercase();
+        let mut packages = Vec::new();
+        self.stream_packages(|name, version, arch| {
+            if !q_lower.is_empty() && !name.to_ascii_lowercase().contains(&q_lower) {
+                return std::ops::ControlFlow::Continue(());
+            }
+            if options.version.as_deref().is_some_and(|w| w != version) {
+                return std::ops::ControlFlow::Continue(());
+            }
+            let mut metadata = BTreeMap::new();
+            if let Some(a) = arch {
+                metadata.insert("architecture".to_owned(), a.to_owned());
+            }
+            packages.push(Package {
+                name: name.to_owned(),
+                version: version.to_owned(),
+                metadata,
+            });
+            std::ops::ControlFlow::Continue(())
+        })?;
+        Ok(packages)
     }
 }
 
@@ -237,10 +252,16 @@ impl IsInstalled for Rpm {
     type Error = Error;
 
     fn is_installed(&self, package: &PackageName) -> Result<bool, Error> {
-        Ok(self
-            .list(package.as_str(), &QueryOptions::default())?
-            .iter()
-            .any(|p| p.name == package.as_str()))
+        let mut found = false;
+        self.stream_packages(|name, _, _| {
+            if name == package.as_str() {
+                found = true;
+                std::ops::ControlFlow::Break(Ok(()))
+            } else {
+                std::ops::ControlFlow::Continue(())
+            }
+        })?;
+        Ok(found)
     }
 }
 
@@ -274,22 +295,22 @@ pub unsafe extern "C" fn neotales_ospm_rpm_list(
         let Ok(rpm) = (unsafe { Rpm::load(library) }) else {
             return -1;
         };
-        let Ok(packages) = rpm.list_all() else {
-            return -1;
-        };
         let callback = callback.expect("checked above");
-        for package in packages {
-            let (Ok(name), Ok(version)) =
-                (CString::new(package.name), CString::new(package.version))
-            else {
-                return -1;
+        let res = rpm.stream_packages(|name, version, _| {
+            let (Ok(name), Ok(version)) = (CString::new(name), CString::new(version)) else {
+                return std::ops::ControlFlow::Break(Err(Error::Database));
             };
             // SAFETY: Caller guarantees callback and context validity.
-            if unsafe { callback(context, name.as_ptr(), version.as_ptr()) } != 0 {
-                return -1;
+            let rc = unsafe { callback(context, name.as_ptr(), version.as_ptr()) };
+            if rc > 0 {
+                std::ops::ControlFlow::Break(Ok(()))
+            } else if rc < 0 {
+                std::ops::ControlFlow::Break(Err(Error::Database))
+            } else {
+                std::ops::ControlFlow::Continue(())
             }
-        }
-        0
+        });
+        if res.is_ok() { 0 } else { -1 }
     }))
     .unwrap_or(-1)
 }

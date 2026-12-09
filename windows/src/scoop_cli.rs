@@ -11,7 +11,7 @@ use neotales_ospm_core::{
     Update, UpdateSources,
 };
 
-use crate::exec_err_to_io;
+use crate::{bound_capture, bound_status, exec_err_to_io, validate_cli_flags};
 
 /// Scoop installation scope.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -30,6 +30,8 @@ pub enum ScoopError {
     Io(std::io::Error),
     /// Empty, flag-like, or metacharacter-containing query.
     InvalidQuery,
+    /// Empty or unsafe explicit version string.
+    InvalidVersion,
     /// Unsupported `QueryOptions::extra` key.
     UnsupportedOption(String),
     /// Scoop returned an unsuccessful exit status.
@@ -46,6 +48,7 @@ impl fmt::Display for ScoopError {
         match self {
             Self::Io(err) => write!(f, "scoop process: {err}"),
             Self::InvalidQuery => f.write_str("invalid, empty, flag-like, or unsafe scoop query"),
+            Self::InvalidVersion => f.write_str("invalid scoop package version"),
             Self::UnsupportedOption(key) => write!(f, "unsupported scoop query option: {key}"),
             Self::CommandFailed { status, stderr } => write!(
                 f,
@@ -60,7 +63,10 @@ impl Error for ScoopError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Io(err) => Some(err),
-            Self::InvalidQuery | Self::UnsupportedOption(_) | Self::CommandFailed { .. } => None,
+            Self::InvalidQuery
+            | Self::InvalidVersion
+            | Self::UnsupportedOption(_)
+            | Self::CommandFailed { .. } => None,
         }
     }
 }
@@ -118,18 +124,29 @@ impl Scoop {
         verb: &str,
         package: &PackageName,
         options: &ActionOptions,
+        allow_version: bool,
     ) -> Result<(), ScoopError> {
         reject_action_extra(options)?;
+        validate_flags(&options.flags)?;
+        let spec = match &options.version {
+            Some(version) if allow_version => {
+                validate_version(version)?;
+                format!("{}@{version}", package.as_str())
+            }
+            Some(_) => return Err(ScoopError::UnsupportedOption("version".to_owned())),
+            None => package.as_str().to_owned(),
+        };
         let mut cmd = self.command().arg(verb);
         if self.scope == ScoopScope::Global {
             cmd = cmd.arg("--global");
         }
-        cmd = cmd
-            .args(&options.flags)
-            .arg(package.as_str())
-            .stdin(Stdio::inherit())
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::piped());
+        cmd = bound_status(
+            cmd.args(&options.flags)
+                .arg(spec)
+                .stdin(Stdio::inherit())
+                .stdout(Stdio::inherit())
+                .stderr(Stdio::piped()),
+        );
         check(
             cmd.exec()
                 .map_err(|err| ScoopError::Io(exec_err_to_io(err)))?,
@@ -137,11 +154,8 @@ impl Scoop {
     }
 
     fn text_output(&self, args: &[&str], flags: &[String]) -> Result<String, ScoopError> {
-        let output = self
-            .command()
-            .args(args)
-            .args(flags)
-            .stdin(Stdio::null())
+        validate_flags(flags)?;
+        let output = bound_capture(self.command().args(args).args(flags).stdin(Stdio::null()))
             .output()
             .map_err(|err| ScoopError::Io(exec_err_to_io(err)))?;
         check_capture(output)
@@ -156,7 +170,7 @@ impl Install for Scoop {
         package: &PackageName,
         options: &ActionOptions,
     ) -> Result<(), Self::Error> {
-        self.run_scoped("install", package, options)
+        self.run_scoped("install", package, options, true)
     }
 }
 
@@ -168,7 +182,7 @@ impl Remove for Scoop {
         package: &PackageName,
         options: &ActionOptions,
     ) -> Result<(), Self::Error> {
-        self.run_scoped("uninstall", package, options)
+        self.run_scoped("uninstall", package, options, false)
     }
 }
 
@@ -180,7 +194,7 @@ impl Update for Scoop {
         package: &PackageName,
         options: &ActionOptions,
     ) -> Result<(), Self::Error> {
-        self.run_scoped("update", package, options)
+        self.run_scoped("update", package, options, false)
     }
 }
 
@@ -189,15 +203,20 @@ impl UpdateSources for Scoop {
 
     fn update_sources_with_options(&self, options: &ActionOptions) -> Result<(), Self::Error> {
         reject_action_extra(options)?;
-        let output = self
-            .command()
-            .arg("update")
-            .args(&options.flags)
-            .stdin(Stdio::inherit())
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::piped())
-            .exec()
-            .map_err(|err| ScoopError::Io(exec_err_to_io(err)))?;
+        validate_flags(&options.flags)?;
+        if options.version.is_some() {
+            return Err(ScoopError::UnsupportedOption("version".to_owned()));
+        }
+        let output = bound_status(
+            self.command()
+                .arg("update")
+                .args(&options.flags)
+                .stdin(Stdio::inherit())
+                .stdout(Stdio::inherit())
+                .stderr(Stdio::piped()),
+        )
+        .exec()
+        .map_err(|err| ScoopError::Io(exec_err_to_io(err)))?;
         check(output)
     }
 }
@@ -208,6 +227,9 @@ impl List for Scoop {
     fn list(&self, query: &str, options: &QueryOptions) -> Result<Vec<Package>, Self::Error> {
         reject_extra(options)?;
         validate_query(query, true)?;
+        if let Some(ver) = &options.version {
+            validate_version(ver)?;
+        }
         let mut args = vec!["list"];
         if !query.is_empty() {
             args.push(query);
@@ -217,7 +239,7 @@ impl List for Scoop {
             &stdout,
             query,
             options.version.as_deref(),
-            &["Installed apps:", "Name "],
+            &["Installed apps:", "Name ", "Name\t"],
         ))
     }
 }
@@ -239,14 +261,37 @@ impl Search for Scoop {
     fn search(&self, query: &str, options: &QueryOptions) -> Result<Vec<Package>, Self::Error> {
         reject_extra(options)?;
         validate_query(query, false)?;
+        if let Some(ver) = &options.version {
+            validate_version(ver)?;
+        }
         let stdout = self.text_output(&["search", query], &options.flags)?;
         Ok(parse_whitespace_table(
             &stdout,
             query,
             options.version.as_deref(),
-            &["Results from", "Name "],
+            &["Results from", "Name ", "Name\t", "WARN"],
         ))
     }
+}
+
+fn validate_flags(flags: &[String]) -> Result<(), ScoopError> {
+    if !validate_cli_flags(flags, true) {
+        return Err(ScoopError::InvalidQuery);
+    }
+    Ok(())
+}
+
+fn validate_version(version: &str) -> Result<(), ScoopError> {
+    if version.trim().is_empty()
+        || version.len() > 128
+        || version.starts_with('-')
+        || !version
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'+'))
+    {
+        return Err(ScoopError::InvalidVersion);
+    }
+    Ok(())
 }
 
 fn reject_extra(options: &QueryOptions) -> Result<(), ScoopError> {
@@ -275,7 +320,7 @@ fn validate_query(query: &str, allow_empty: bool) -> Result<(), ScoopError> {
         || query.starts_with('-')
         || query
             .chars()
-            .any(|c| c == '\0' || c.is_control() || "&|^%<>\"`;$".contains(c))
+            .any(|c| c == '\0' || c.is_control() || "&|^%<>\"`;$!".contains(c))
     {
         return Err(ScoopError::InvalidQuery);
     }
@@ -296,6 +341,7 @@ fn parse_whitespace_table(
             || trimmed
                 .chars()
                 .all(|c| c == '-' || c == '=' || c.is_whitespace())
+            || trimmed.starts_with('\'')
             || skip_prefixes.iter().any(|p| trimmed.starts_with(p))
         {
             continue;
@@ -304,17 +350,29 @@ fn parse_whitespace_table(
         let Some(name) = cols.next() else {
             continue;
         };
-        let version = cols.next().unwrap_or("").to_owned();
+        let raw_ver = cols.next().unwrap_or("");
+        let version = raw_ver
+            .strip_prefix('(')
+            .and_then(|s| s.strip_suffix(')'))
+            .unwrap_or(raw_ver)
+            .to_owned();
         if !q_lower.is_empty() && !name.to_ascii_lowercase().contains(&q_lower) {
             continue;
         }
         if wanted_ver.is_some_and(|w| w != version) {
             continue;
         }
+        let mut metadata = BTreeMap::new();
+        if let Some(source) = cols.next()
+            && source != "-->"
+            && !source.is_empty()
+        {
+            metadata.insert("source".to_owned(), source.to_owned());
+        }
         pkgs.push(Package {
             name: name.to_owned(),
             version,
-            metadata: BTreeMap::new(),
+            metadata,
         });
     }
     pkgs

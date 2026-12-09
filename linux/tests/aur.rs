@@ -130,3 +130,28 @@ fn aur_search_info_foreign_list_and_remove() {
     info_handle.join().unwrap();
     assert_eq!(info.maintainer.as_deref(), Some("jguer"));
 }
+
+#[test]
+fn aur_rejects_ssrf_and_credential_urls_and_handles_empty_foreign_exit_1() {
+    for bad in [
+        "https://user:pass@aur.archlinux.org",
+        "https://169.254.169.254",
+        "https://10.0.0.1",
+        "http://192.168.1.1",
+    ] {
+        assert!(matches!(
+            Aur::new().with_rpc_base_url(bad),
+            Err(AurError::InvalidBaseUrl)
+        ));
+    }
+
+    let fake_empty = FakePacman::new("");
+    fs::write(fake_empty.path(), "#!/bin/sh\nexit 1\n").unwrap();
+    fs::set_permissions(fake_empty.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let aur_empty = Aur::new().with_pacman(fake_empty.path());
+    assert!(
+        retry(|| aur_empty.list("", &QueryOptions::default()))
+            .unwrap()
+            .is_empty()
+    );
+}

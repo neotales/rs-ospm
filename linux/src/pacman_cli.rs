@@ -7,7 +7,7 @@ use std::process::{ExitStatus, Stdio};
 use neotales_exec::Command;
 use neotales_ospm_core::{ActionOptions, Install, PackageName, Remove};
 
-use crate::exec_err_to_io;
+use crate::{bound_status, exec_err_to_io, validate_cli_flags};
 
 /// Failure invoking pacman.
 #[derive(Debug)]
@@ -34,7 +34,14 @@ impl fmt::Display for PacmanError {
         }
     }
 }
-impl Error for PacmanError {}
+impl Error for PacmanError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Io(e) => Some(e),
+            Self::Exit { .. } => None,
+        }
+    }
+}
 
 /// Explicit pacman CLI backend. It never invokes sudo.
 #[derive(Debug, Clone)]
@@ -67,16 +74,26 @@ impl Pacman {
         package: &PackageName,
         options: &ActionOptions,
     ) -> Result<(), PacmanError> {
-        let output = self
-            .command()
-            .arg(action)
-            .args(&options.flags)
-            .args(["--", package.as_str()])
-            .stdin(Stdio::inherit())
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::piped())
-            .exec()
-            .map_err(|err| PacmanError::Io(exec_err_to_io(err)))?;
+        if !validate_cli_flags(&options.flags)
+            || options.version.is_some()
+            || !options.extra.is_empty()
+        {
+            return Err(PacmanError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "unsupported or unsafe pacman option",
+            )));
+        }
+        let output = bound_status(
+            self.command()
+                .arg(action)
+                .args(&options.flags)
+                .args(["--", package.as_str()])
+                .stdin(Stdio::inherit())
+                .stdout(Stdio::inherit())
+                .stderr(Stdio::piped()),
+        )
+        .exec()
+        .map_err(|err| PacmanError::Io(exec_err_to_io(err)))?;
         if output.status.success() {
             Ok(())
         } else {

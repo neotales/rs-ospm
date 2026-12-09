@@ -7,8 +7,10 @@ use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
 use std::io::Read;
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use neotales_exec::Command;
@@ -17,7 +19,7 @@ use neotales_ospm_core::{
 };
 use serde::Deserialize;
 
-use crate::exec_err_to_io;
+use crate::{bound_capture, bound_status, exec_err_to_io, validate_cli_flags};
 
 const DEFAULT_AUR_BASE_URL: &str = "https://aur.archlinux.org";
 const MAX_RPC_JSON_BYTES: u64 = 4 * 1024 * 1024;
@@ -139,16 +141,15 @@ impl Aur {
     /// Overrides the AUR base URL. Accepts `https://...` or loopback `http://127.0.0.1...` / `http://[::1]...`.
     pub fn with_rpc_base_url(mut self, base_url: impl Into<String>) -> Result<Self, AurError> {
         let raw = base_url.into();
-        let trimmed = raw.trim_end_matches('/').to_owned();
-        let is_https = trimmed.starts_with("https://") && trimmed.len() > 8;
-        let is_loopback_http = trimmed.starts_with("http://127.0.0.1:")
-            || trimmed == "http://127.0.0.1"
-            || trimmed.starts_with("http://[::1]:")
-            || trimmed == "http://[::1]";
-        if (!is_https && !is_loopback_http) || trimmed.chars().any(char::is_control) {
+        if raw.chars().any(char::is_control) {
             return Err(AurError::InvalidBaseUrl);
         }
-        self.rpc_base_url = trimmed;
+        let parsed =
+            reqwest::Url::parse(raw.trim_end_matches('/')).map_err(|_| AurError::InvalidBaseUrl)?;
+        if !valid_rpc_base_url(&parsed) {
+            return Err(AurError::InvalidBaseUrl);
+        }
+        self.rpc_base_url = parsed.as_str().trim_end_matches('/').to_owned();
         Ok(self)
     }
 
@@ -188,17 +189,20 @@ impl Aur {
     }
 
     fn get_rpc_json(&self, url: &str) -> Result<AurRpcResponse, AurError> {
-        let client = reqwest::blocking::Client::builder()
-            .timeout(Duration::from_secs(20))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|e| AurError::Http(e.to_string()))?;
-        let resp = client
+        let resp = shared_aur_client()?
             .get(url)
             .send()
-            .map_err(|e| AurError::Http(e.to_string()))?;
+            .map_err(|e| AurError::Http(e.without_url().to_string()))?;
         if !resp.status().is_success() {
             return Err(AurError::Http(format!("HTTP {}", resp.status())));
+        }
+        if resp
+            .content_length()
+            .is_some_and(|len| len > MAX_RPC_JSON_BYTES)
+        {
+            return Err(AurError::Http(
+                "AUR RPC response exceeded 4 MiB cap".to_owned(),
+            ));
         }
         let mut buf = Vec::new();
         resp.take(MAX_RPC_JSON_BYTES + 1)
@@ -243,17 +247,22 @@ impl Remove for Aur {
         if let Some(key) = options.extra.keys().next() {
             return Err(AurError::UnsupportedOption(key.clone()));
         }
+        if options.version.is_some() {
+            return Err(AurError::UnsupportedOption("version".to_owned()));
+        }
+        validate_flags(&options.flags)?;
         let mut cmd = self.command().arg("-R");
         if self.assume_yes {
             cmd = cmd.arg("--noconfirm");
         }
-        cmd = cmd
-            .args(&options.flags)
-            .arg("--")
-            .arg(package.as_str())
-            .stdin(Stdio::inherit())
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::piped());
+        cmd = bound_status(
+            cmd.args(&options.flags)
+                .arg("--")
+                .arg(package.as_str())
+                .stdin(Stdio::inherit())
+                .stdout(Stdio::inherit())
+                .stderr(Stdio::piped()),
+        );
         let output = cmd
             .exec()
             .map_err(|err| AurError::Io(exec_err_to_io(err)))?;
@@ -275,15 +284,23 @@ impl List for Aur {
     fn list(&self, query: &str, options: &QueryOptions) -> Result<Vec<Package>, Self::Error> {
         reject_extra(options)?;
         validate_query(query, true)?;
-        let output = self
-            .command()
-            .arg("-Qm")
-            .args(&options.flags)
-            .env("LC_ALL", "C")
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|err| AurError::Io(exec_err_to_io(err)))?;
+        validate_flags(&options.flags)?;
+        let output = bound_capture(
+            self.command()
+                .arg("-Qm")
+                .args(&options.flags)
+                .env("LC_ALL", "C")
+                .stdin(Stdio::null()),
+        )
+        .output()
+        .map_err(|err| AurError::Io(exec_err_to_io(err)))?;
         if !output.status.success() {
+            if output.status.code() == Some(1)
+                && output.stdout.is_empty()
+                && output.stderr.is_empty()
+            {
+                return Ok(Vec::new());
+            }
             return Err(AurError::CommandFailed {
                 status: output.status,
                 stderr: output.stderr,
@@ -365,6 +382,92 @@ impl Search for Aur {
     }
 }
 
+fn shared_aur_client() -> Result<&'static reqwest::blocking::Client, AurError> {
+    static CLIENT: OnceLock<Result<reqwest::blocking::Client, String>> = OnceLock::new();
+    match CLIENT.get_or_init(|| {
+        reqwest::blocking::Client::builder()
+            .connect_timeout(Duration::from_secs(30))
+            .timeout(Duration::from_secs(20))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|e| e.without_url().to_string())
+    }) {
+        Ok(client) => Ok(client),
+        Err(msg) => Err(AurError::Http(msg.clone())),
+    }
+}
+
+fn is_forbidden_non_loopback_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_forbidden_v4(v4),
+        IpAddr::V6(v6) => {
+            if v6.is_loopback() {
+                return false;
+            }
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_forbidden_v4(mapped);
+            }
+            let segs = v6.segments();
+            v6.is_unspecified()
+                || v6.is_multicast()
+                || (segs[0] & 0xfe00) == 0xfc00
+                || (segs[0] & 0xffc0) == 0xfe80
+                || (segs[0] == 0x2001 && segs[1] == 0x0db8)
+        }
+    }
+}
+
+fn is_forbidden_v4(v4: Ipv4Addr) -> bool {
+    if v4.is_loopback() {
+        return false;
+    }
+    let o = v4.octets();
+    v4.is_private()
+        || v4.is_link_local()
+        || v4.is_broadcast()
+        || v4.is_multicast()
+        || v4.is_unspecified()
+        || (o[0] == 100 && (64..=127).contains(&o[1]))
+        || (o[0] == 192 && o[1] == 0 && o[2] == 2)
+        || (o[0] == 198 && o[1] == 51 && o[2] == 100)
+        || (o[0] == 203 && o[1] == 0 && o[2] == 113)
+        || o[0] == 0
+}
+
+fn valid_rpc_base_url(url: &reqwest::Url) -> bool {
+    if !url.username().is_empty() || url.password().is_some() || url.cannot_be_a_base() {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    match url.scheme() {
+        "http" => {
+            bare.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+                || bare.eq_ignore_ascii_case("localhost")
+        }
+        "https" => {
+            if let Ok(ip) = bare.parse::<IpAddr>() {
+                !is_forbidden_non_loopback_ip(ip)
+            } else {
+                true
+            }
+        }
+        _ => false,
+    }
+}
+
+fn validate_flags(flags: &[String]) -> Result<(), AurError> {
+    if !validate_cli_flags(flags) {
+        return Err(AurError::InvalidQuery);
+    }
+    Ok(())
+}
+
 fn reject_extra(options: &QueryOptions) -> Result<(), AurError> {
     if let Some(key) = options.extra.keys().next() {
         return Err(AurError::UnsupportedOption(key.clone()));
@@ -381,6 +484,8 @@ fn validate_query(query: &str, allow_empty: bool) -> Result<(), AurError> {
         };
     }
     if query.len() > 256
+        || query == "."
+        || query == ".."
         || query.starts_with('-')
         || query
             .chars()

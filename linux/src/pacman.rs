@@ -41,11 +41,20 @@ impl fmt::Display for Error {
         }
     }
 }
-impl std::error::Error for Error {}
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Load(e) => Some(e),
+            Self::Version(_) | Self::InvalidInput | Self::Query | Self::UnsupportedOption(_) => {
+                None
+            }
+        }
+    }
+}
 
 /// Native pacman client backed by a loaded shim.
 pub struct Pacman {
-    library: Library,
+    _library: &'static Library,
     enumerate: Enumerate,
     alpm: CString,
     root: CString,
@@ -68,26 +77,32 @@ impl Pacman {
         root: &str,
         dbpath: &str,
     ) -> Result<Self, Error> {
+        let shim = shim.as_ref();
+        if !shim.is_absolute() {
+            return Err(Error::InvalidInput);
+        }
         let alpm = CString::new(alpm).map_err(|_| Error::InvalidInput)?;
         let root = CString::new(root).map_err(|_| Error::InvalidInput)?;
         let dbpath = CString::new(dbpath).map_err(|_| Error::InvalidInput)?;
-        // SAFETY: The caller accepts the library loading contract.
-        let library = unsafe { Library::new(shim.as_ref()) }.map_err(Error::Load)?;
-        // SAFETY: The caller promises the shim provides these ABI symbols.
-        let (version, enumerate) = unsafe {
-            let version = *library
+        let library = crate::pin_library(shim).map_err(Error::Load)?;
+        // SAFETY: The caller promises the shim provides the ABI version symbol.
+        let version = unsafe {
+            let version_fn = *library
                 .get::<unsafe extern "C" fn() -> u32>(b"neotales_ospm_pacman_abi_version\0")
                 .map_err(Error::Load)?;
-            let enumerate = *library
-                .get::<Enumerate>(b"neotales_ospm_pacman_list\0")
-                .map_err(Error::Load)?;
-            (version(), enumerate)
+            version_fn()
         };
         if version != 1 {
             return Err(Error::Version(version));
         }
+        // SAFETY: ABI version 1 verified above.
+        let enumerate = unsafe {
+            *library
+                .get::<Enumerate>(b"neotales_ospm_pacman_list\0")
+                .map_err(Error::Load)?
+        };
         Ok(Self {
-            library,
+            _library: library,
             enumerate,
             alpm,
             root,
@@ -133,7 +148,6 @@ impl List for Pacman {
             return Err(Error::UnsupportedOption(key.clone()));
         }
         let mut packages: Vec<Package> = Vec::new();
-        let _keep_loaded = &self.library;
         // SAFETY: Shim and its dependencies were validated by the caller of load;
         // context points to the live vector throughout this synchronous call.
         let status = unsafe {

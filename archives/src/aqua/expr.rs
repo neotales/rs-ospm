@@ -36,21 +36,35 @@ enum Token {
     Or,
 }
 
+const MAX_EXPR_BYTES: usize = 16 * 1024;
+const MAX_EXPR_TOKENS: usize = 1024;
+const MAX_EXPR_DEPTH: usize = 64;
+
 /// Tokenize an expression, rejecting characters outside the subset.
 fn tokenize(input: &str) -> Result<Vec<Token>, ()> {
+    if input.len() > MAX_EXPR_BYTES {
+        return Err(());
+    }
     let mut chars = input.chars().peekable();
     let mut tokens = Vec::new();
+    let push_token = |tokens: &mut Vec<Token>, token: Token| -> Result<(), ()> {
+        if tokens.len() >= MAX_EXPR_TOKENS {
+            return Err(());
+        }
+        tokens.push(token);
+        Ok(())
+    };
     while let Some(ch) = chars.next() {
         match ch {
             ch if ch.is_whitespace() => {}
-            '(' => tokens.push(Token::Open),
-            ')' => tokens.push(Token::Close),
-            '[' => tokens.push(Token::OpenList),
-            ']' => tokens.push(Token::CloseList),
-            ',' => tokens.push(Token::Comma),
+            '(' => push_token(&mut tokens, Token::Open)?,
+            ')' => push_token(&mut tokens, Token::Close)?,
+            '[' => push_token(&mut tokens, Token::OpenList)?,
+            ']' => push_token(&mut tokens, Token::CloseList)?,
+            ',' => push_token(&mut tokens, Token::Comma)?,
             '=' => {
                 if chars.next_if_eq(&'=').is_some() {
-                    tokens.push(Token::Equal);
+                    push_token(&mut tokens, Token::Equal)?;
                 } else {
                     // A single `=` is not an expr operator.
                     return Err(());
@@ -58,26 +72,26 @@ fn tokenize(input: &str) -> Result<Vec<Token>, ()> {
             }
             '!' => {
                 if chars.next_if_eq(&'=').is_some() {
-                    tokens.push(Token::NotEqual);
+                    push_token(&mut tokens, Token::NotEqual)?;
                 } else {
-                    tokens.push(Token::Not);
+                    push_token(&mut tokens, Token::Not)?;
                 }
             }
             '&' => {
                 if chars.next_if_eq(&'&').is_some() {
-                    tokens.push(Token::And);
+                    push_token(&mut tokens, Token::And)?;
                 } else {
                     return Err(());
                 }
             }
             '|' => {
                 if chars.next_if_eq(&'|').is_some() {
-                    tokens.push(Token::Or);
+                    push_token(&mut tokens, Token::Or)?;
                 } else {
                     return Err(());
                 }
             }
-            '"' => tokens.push(Token::Str(read_string(&mut chars)?)),
+            '"' => push_token(&mut tokens, Token::Str(read_string(&mut chars)?))?,
             ch if ch.is_ascii_alphabetic() || ch == '_' => {
                 let mut ident = String::new();
                 ident.push(ch);
@@ -87,7 +101,7 @@ fn tokenize(input: &str) -> Result<Vec<Token>, ()> {
                     ident.push(next);
                     chars.next();
                 }
-                tokens.push(Token::Ident(ident));
+                push_token(&mut tokens, Token::Ident(ident))?;
             }
             _ => return Err(()),
         }
@@ -122,10 +136,22 @@ fn read_string(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Result<S
 struct Parser<'a> {
     tokens: Vec<Token>,
     position: usize,
+    depth: usize,
     context: &'a Context<'a>,
 }
 
 impl Parser<'_> {
+    /// Run a parser step within the bounded nesting budget.
+    fn with_depth<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T, ()>) -> Result<T, ()> {
+        if self.depth >= MAX_EXPR_DEPTH {
+            return Err(());
+        }
+        self.depth += 1;
+        let result = f(self);
+        self.depth -= 1;
+        result
+    }
+
     /// The token at the cursor, without consuming it.
     fn peek(&self) -> Option<&Token> {
         self.tokens.get(self.position)
@@ -163,39 +189,45 @@ impl Parser<'_> {
 
     /// Parse `a or b` and `a || b`.
     fn parse_or(&mut self) -> Result<bool, ()> {
-        let mut value = self.parse_and()?;
-        loop {
-            if self.at(&Token::Or) || self.at_ident("or") {
-                self.position += 1;
-                let right = self.parse_and()?;
-                value = value || right;
-            } else {
-                return Ok(value);
+        self.with_depth(|parser| {
+            let mut value = parser.parse_and()?;
+            loop {
+                if parser.at(&Token::Or) || parser.at_ident("or") {
+                    parser.position += 1;
+                    let right = parser.parse_and()?;
+                    value = value || right;
+                } else {
+                    return Ok(value);
+                }
             }
-        }
+        })
     }
 
     /// Parse `a and b` and `a && b`.
     fn parse_and(&mut self) -> Result<bool, ()> {
-        let mut value = self.parse_not()?;
-        loop {
-            if self.at(&Token::And) || self.at_ident("and") {
-                self.position += 1;
-                let right = self.parse_not()?;
-                value = value && right;
-            } else {
-                return Ok(value);
+        self.with_depth(|parser| {
+            let mut value = parser.parse_not()?;
+            loop {
+                if parser.at(&Token::And) || parser.at_ident("and") {
+                    parser.position += 1;
+                    let right = parser.parse_not()?;
+                    value = value && right;
+                } else {
+                    return Ok(value);
+                }
             }
-        }
+        })
     }
 
     /// Parse a negated value.
     fn parse_not(&mut self) -> Result<bool, ()> {
-        if self.at(&Token::Not) || self.at_ident("not") {
-            self.position += 1;
-            return Ok(!self.parse_not()?);
-        }
-        self.parse_primary()
+        self.with_depth(|parser| {
+            if parser.at(&Token::Not) || parser.at_ident("not") {
+                parser.position += 1;
+                return Ok(!parser.parse_not()?);
+            }
+            parser.parse_primary()
+        })
     }
 
     /// Parse a comparison, function call, literal, or parenthesized group.
@@ -249,7 +281,11 @@ impl Parser<'_> {
         if self.at_ident("matches") {
             self.position += 1;
             let pattern = self.parse_value()?;
-            let regex = regex::Regex::new(&pattern).map_err(|_| ())?;
+            let regex = regex::RegexBuilder::new(&pattern)
+                .size_limit(64 * 1024)
+                .dfa_size_limit(64 * 1024)
+                .build()
+                .map_err(|_| ())?;
             return Ok(regex.is_match(&left));
         }
         Err(())
@@ -271,51 +307,73 @@ impl Parser<'_> {
 
     /// Parse a value, which may be a literal or a string function.
     fn parse_value(&mut self) -> Result<String, ()> {
-        match self.peek().cloned() {
-            Some(Token::Str(value)) => {
-                self.position += 1;
-                Ok(value)
+        self.with_depth(|parser| {
+            enum Head {
+                Str,
+                Version,
+                SemVer,
+                TrimV,
+                TrimPrefix,
+                TrimSuffix,
             }
-            Some(Token::Ident(name)) if name == "Version" => {
-                self.position += 1;
-                Ok(self.context.version.to_owned())
-            }
-            Some(Token::Ident(name)) if name == "SemVer" => {
-                if !self.context.allow_semver_variable {
-                    return Err(());
+            let head = match parser.peek() {
+                Some(Token::Str(_)) => Head::Str,
+                Some(Token::Ident(name)) => match name.as_str() {
+                    "Version" => Head::Version,
+                    "SemVer" => Head::SemVer,
+                    "trimV" => Head::TrimV,
+                    "trimPrefix" => Head::TrimPrefix,
+                    "trimSuffix" => Head::TrimSuffix,
+                    _ => return Err(()),
+                },
+                _ => return Err(()),
+            };
+            let pos = parser.position;
+            match head {
+                Head::Str => {
+                    parser.position += 1;
+                    let Token::Str(value) = &mut parser.tokens[pos] else {
+                        unreachable!();
+                    };
+                    Ok(std::mem::take(value))
                 }
-                self.position += 1;
-                Ok(self.context.semver.to_owned())
-            }
-            Some(Token::Ident(name)) => {
-                self.position += 1;
-                match name.as_str() {
-                    "trimV" => {
-                        self.take(&Token::Open)?;
-                        let value = self.parse_value()?;
-                        self.take(&Token::Close)?;
-                        Ok(value.strip_prefix('v').unwrap_or(&value).to_owned())
+                Head::Version => {
+                    parser.position += 1;
+                    Ok(parser.context.version.to_owned())
+                }
+                Head::SemVer => {
+                    if !parser.context.allow_semver_variable {
+                        return Err(());
                     }
-                    "trimPrefix" | "trimSuffix" => {
-                        self.take(&Token::Open)?;
-                        // Aqua's expr functions follow Go's strings package:
-                        // `trimPrefix(s, prefix)`, not sprig's `(prefix, s)`.
-                        let value = self.parse_value()?;
-                        self.take(&Token::Comma)?;
-                        let affix = self.parse_value()?;
-                        let value = if name == "trimPrefix" {
-                            value.strip_prefix(&affix).unwrap_or(&value).to_owned()
-                        } else {
-                            value.strip_suffix(&affix).unwrap_or(&value).to_owned()
-                        };
-                        self.take(&Token::Close)?;
-                        Ok(value)
-                    }
-                    _ => Err(()),
+                    parser.position += 1;
+                    Ok(parser.context.semver.to_owned())
+                }
+                Head::TrimV => {
+                    parser.position += 1;
+                    parser.take(&Token::Open)?;
+                    let value = parser.parse_value()?;
+                    parser.take(&Token::Close)?;
+                    Ok(value.strip_prefix('v').unwrap_or(&value).to_owned())
+                }
+                Head::TrimPrefix | Head::TrimSuffix => {
+                    let is_prefix = matches!(head, Head::TrimPrefix);
+                    parser.position += 1;
+                    parser.take(&Token::Open)?;
+                    // Aqua's expr functions follow Go's strings package:
+                    // `trimPrefix(s, prefix)`, not sprig's `(prefix, s)`.
+                    let value = parser.parse_value()?;
+                    parser.take(&Token::Comma)?;
+                    let affix = parser.parse_value()?;
+                    let value = if is_prefix {
+                        value.strip_prefix(&affix).unwrap_or(&value).to_owned()
+                    } else {
+                        value.strip_suffix(&affix).unwrap_or(&value).to_owned()
+                    };
+                    parser.take(&Token::Close)?;
+                    Ok(value)
                 }
             }
-            _ => Err(()),
-        }
+        })
     }
 
     /// Parse `in [ ... ]`.
@@ -345,6 +403,7 @@ pub(crate) fn evaluate(input: &str, context: &Context<'_>) -> Result<bool, ()> {
     Parser {
         tokens,
         position: 0,
+        depth: 0,
         context,
     }
     .parse()
@@ -474,5 +533,20 @@ mod tests {
             ),
             Ok(true)
         );
+    }
+
+    #[test]
+    fn rejects_deep_nesting_and_oversized_inputs() {
+        let context = context("v1.0.0", "1.0.0");
+        let deep = format!("{}true{}", "(".repeat(128), ")".repeat(128));
+        assert_eq!(evaluate(&deep, &context), Err(()));
+        let deep_trim = format!(
+            "{}Version{} == \"v1.0.0\"",
+            "trimV(".repeat(128),
+            ")".repeat(128)
+        );
+        assert_eq!(evaluate(&deep_trim, &context), Err(()));
+        let oversized = format!("Version == \"{}\"", "a".repeat(20_000));
+        assert_eq!(evaluate(&oversized, &context), Err(()));
     }
 }

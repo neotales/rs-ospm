@@ -30,7 +30,9 @@ mod node;
 
 pub use node::{NodeError, NodeRuntime};
 
-use crate::exec_err_to_io;
+use crate::{
+    CLI_TIMEOUT, exec_err_to_io, sanitize_stderr, validate_cli_flags_os, validate_cli_flags_str,
+};
 use json::Json;
 
 pub(crate) const MAX_STREAM_BYTES: usize = 16 * 1024 * 1024;
@@ -235,13 +237,23 @@ impl Npm {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
+        let flags: Vec<std::ffi::OsString> = flags
+            .into_iter()
+            .map(|s| s.as_ref().to_os_string())
+            .collect();
+        validate_cli_flags_os(&flags).map_err(|expected| NpmError::InvalidOption {
+            key: "flags".into(),
+            expected,
+        })?;
         self.check_prefix_arguments()?;
         let mut command = self.with_prefix_arg(self.command().args(["install", "--global"]));
-        command = command.args(["--no-audit", "--no-fund", "--progress=false"]);
+        command = command
+            .args(&flags)
+            .args(["--no-audit", "--no-fund", "--progress=false"]);
         if !self.allow_scripts {
             command = command.arg("--ignore-scripts");
         }
-        command = command.args(flags).arg(package.argument());
+        command = command.arg(package.argument());
         run_status(command)
     }
 
@@ -260,11 +272,19 @@ impl Npm {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
+        let flags: Vec<std::ffi::OsString> = flags
+            .into_iter()
+            .map(|s| s.as_ref().to_os_string())
+            .collect();
+        validate_cli_flags_os(&flags).map_err(|expected| NpmError::InvalidOption {
+            key: "flags".into(),
+            expected,
+        })?;
         self.check_prefix_arguments()?;
         let command = self
             .with_prefix_arg(self.command().args(["uninstall", "--global"]))
+            .args(&flags)
             .args(["--no-audit", "--no-fund", "--progress=false"])
-            .args(flags)
             .arg(package.name());
         run_status(command)
     }
@@ -315,6 +335,9 @@ impl Remove for Npm {
         if let Some(key) = options.extra.keys().next() {
             return Err(NpmError::UnsupportedOption(key.clone()));
         }
+        if options.version.is_some() {
+            return Err(NpmError::UnsupportedOption("version".into()));
+        }
         let package = NpmPackage::new(package.as_str()).map_err(NpmError::InvalidPackage)?;
         self.remove_package_with_flags(&package, &options.flags)
     }
@@ -341,6 +364,10 @@ impl List for Npm {
         if query.contains('\0') {
             return Err(NpmError::InvalidQuery);
         }
+        validate_cli_flags_str(&options.flags).map_err(|expected| NpmError::InvalidOption {
+            key: "flags".into(),
+            expected,
+        })?;
         self.check_prefix_arguments()?;
         if self.prefix_has_no_packages()? {
             self.verify_backend()?;
@@ -352,7 +379,7 @@ impl List for Npm {
             Err(_) if !output.status.success() => {
                 return Err(NpmError::CommandFailed {
                     status: output.status,
-                    stderr: output.stderr,
+                    stderr: sanitize_stderr(&output.stderr),
                 });
             }
             Err(_) => return Err(NpmError::InvalidOutput),
@@ -367,7 +394,7 @@ impl List for Npm {
         if !output.status.success() {
             return Err(NpmError::CommandFailed {
                 status: output.status,
-                stderr: output.stderr,
+                stderr: sanitize_stderr(&output.stderr),
             });
         }
         let mut packages = parse_installed(&value)?;
@@ -389,13 +416,17 @@ impl Search for Npm {
     fn search(&self, query: &str, options: &QueryOptions) -> Result<Vec<Package>, Self::Error> {
         let limit = search_limit(options)?;
         validate_search_query(query)?;
+        validate_cli_flags_str(&options.flags).map_err(|expected| NpmError::InvalidOption {
+            key: "flags".into(),
+            expected,
+        })?;
         let output = run_captured(self.search_command(query, limit, &options.flags))?;
         let value = match Json::parse(&output.stdout) {
             Ok(value) => value,
             Err(_) if !output.status.success() => {
                 return Err(NpmError::CommandFailed {
                     status: output.status,
-                    stderr: output.stderr,
+                    stderr: sanitize_stderr(&output.stderr),
                 });
             }
             Err(_) => return Err(NpmError::InvalidOutput),
@@ -410,7 +441,7 @@ impl Search for Npm {
         if !output.status.success() {
             return Err(NpmError::CommandFailed {
                 status: output.status,
-                stderr: output.stderr,
+                stderr: sanitize_stderr(&output.stderr),
             });
         }
         let mut packages = parse_search(&value)?;
@@ -612,6 +643,7 @@ fn run_captured(command: Command) -> Result<Output, NpmError> {
         .stdin(Stdio::null())
         .max_output_bytes(MAX_STREAM_BYTES)
         .fail_on_output_limit(true)
+        .timeout(CLI_TIMEOUT)
         .output()
         .map_err(|error| match error {
             neotales_exec::Error::OutputTooLarge { stream, limit, .. } => {
@@ -643,7 +675,7 @@ fn run_status(command: Command) -> Result<(), NpmError> {
     }
     Err(NpmError::CommandFailed {
         status: output.status,
-        stderr: output.stderr,
+        stderr: sanitize_stderr(&output.stderr),
     })
 }
 

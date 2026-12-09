@@ -4,13 +4,15 @@ use std::error::Error;
 use std::ffi::OsStr;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::process::{ExitStatus, Stdio};
+use std::process::ExitStatus;
 
 use neotales_exec::{Command, Output};
 use neotales_ospm_core::Package;
 use serde::Deserialize;
 
-use crate::exec_err_to_io;
+use crate::{
+    bound_capture, bound_status, sanitize_stderr, validate_cli_flags_os, windows_argument_is_safe,
+};
 
 /// Validated Composer package identifier (`vendor/package[:constraint]`).
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -47,7 +49,9 @@ impl ComposerPackage {
             return Err(InvalidComposerPackage);
         }
         if let Some(c) = constraint
-            && (c.is_empty() || c.chars().any(|ch| "&|^%<>\"`;$".contains(ch) && ch != '^'))
+            && (c.is_empty()
+                || c.chars().any(|ch| "&|^%<>\"`;$!".contains(ch) && ch != '^')
+                || !windows_argument_is_safe(c))
         {
             return Err(InvalidComposerPackage);
         }
@@ -238,13 +242,12 @@ impl Composer {
 
     /// Lists globally installed packages (`composer global show --format=json --no-interaction`).
     pub fn list(&self) -> Result<Vec<Package>, ComposerError> {
-        let output = self
-            .command()
-            .args(["global", "show", "--format=json", "--no-interaction"])
-            .env("COMPOSER_NO_INTERACTION", "1")
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|err| ComposerError::Io(exec_err_to_io(err)))?;
+        let output = bound_capture(
+            self.command()
+                .args(["global", "show", "--format=json", "--no-interaction"])
+                .env("COMPOSER_NO_INTERACTION", "1"),
+        )
+        .map_err(ComposerError::Io)?;
         let stdout = check_capture(output)?;
         if stdout.trim().is_empty() {
             return Ok(Vec::new());
@@ -281,13 +284,12 @@ impl Composer {
     /// Searches Packagist (`composer search --no-interaction -- <query>`).
     pub fn search(&self, query: &str) -> Result<Vec<Package>, ComposerError> {
         validate_query(query)?;
-        let output = self
-            .command()
-            .args(["search", "--no-interaction", "--", query])
-            .env("COMPOSER_NO_INTERACTION", "1")
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|err| ComposerError::Io(exec_err_to_io(err)))?;
+        let output = bound_capture(
+            self.command()
+                .args(["search", "--no-interaction", "--", query])
+                .env("COMPOSER_NO_INTERACTION", "1"),
+        )
+        .map_err(ComposerError::Io)?;
         let stdout = check_capture(output)?;
         let mut pkgs = Vec::new();
         for line in stdout.lines() {
@@ -322,24 +324,28 @@ impl Composer {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
-        let output = self
-            .command()
-            .arg("global")
-            .args(prefix)
-            .args(flags)
-            .arg(target)
-            .env("COMPOSER_NO_INTERACTION", "1")
-            .stdin(Stdio::inherit())
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::piped())
-            .exec()
-            .map_err(|err| ComposerError::Io(exec_err_to_io(err)))?;
+        let flags: Vec<std::ffi::OsString> = flags
+            .into_iter()
+            .map(|s| s.as_ref().to_os_string())
+            .collect();
+        validate_cli_flags_os(&flags).map_err(|msg| {
+            ComposerError::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, msg))
+        })?;
+        let output = bound_status(
+            self.command()
+                .arg("global")
+                .args(prefix)
+                .args(&flags)
+                .arg(target)
+                .env("COMPOSER_NO_INTERACTION", "1"),
+        )
+        .map_err(ComposerError::Io)?;
         if output.status.success() {
             Ok(())
         } else {
             Err(ComposerError::CommandFailed {
                 status: output.status,
-                stderr: output.stderr,
+                stderr: sanitize_stderr(&output.stderr),
             })
         }
     }
@@ -349,9 +355,10 @@ fn validate_query(query: &str) -> Result<(), ComposerError> {
     if query.is_empty()
         || query.len() > 256
         || query.starts_with('-')
+        || !windows_argument_is_safe(query)
         || query
             .chars()
-            .any(|c| c == '\0' || c.is_control() || "&|^%<>\"`;$".contains(c))
+            .any(|c| c == '\0' || c.is_control() || "&|^%<>\"`;$!".contains(c))
     {
         return Err(ComposerError::InvalidQuery);
     }
@@ -362,7 +369,7 @@ fn check_capture(output: Output) -> Result<String, ComposerError> {
     if !output.status.success() {
         return Err(ComposerError::CommandFailed {
             status: output.status,
-            stderr: output.stderr,
+            stderr: sanitize_stderr(&output.stderr),
         });
     }
     String::from_utf8(output.stdout).map_err(|e| ComposerError::InvalidOutput(e.to_string()))

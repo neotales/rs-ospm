@@ -90,4 +90,14 @@ fn mint_package_validation_and_operations() {
     assert_eq!(listed[0].name, "realm/SwiftLint");
     assert_eq!(listed[0].version, "0.57.0");
     assert!(retry(|| mint.is_installed("SwiftLint")).unwrap());
+
+    let multi_fake = FakeBin::new(
+        "Installed packages:\nrealm/SwiftLint\n - 0.56.0\n - 0.57.0 *\nowner/tool@1.2.3\n",
+    );
+    let multi_mint = Mint::with_executable(multi_fake.path());
+    let multi = retry(|| multi_mint.list()).unwrap();
+    assert_eq!(multi.len(), 2);
+    assert_eq!(multi[0].version, "0.57.0");
+    assert_eq!(multi[1].name, "owner/tool");
+    assert_eq!(multi[1].version, "1.2.3");
 }

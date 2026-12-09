@@ -122,3 +122,18 @@ fn dnf_operations_and_queries() {
     retry(|| dnf.install_file(&rpm)).unwrap();
     assert_eq!(fake.args()[..2], ["install", "-y"]);
 }
+
+#[test]
+fn dnf_is_installed_does_not_false_match_subpackage_dot_prefix() {
+    let fake = FakeBin::new(
+        "dnf",
+        "Installed Packages\nripgrep.plugin.x86_64 1.0.0 @updates\n",
+        "",
+        0,
+    );
+    let dnf = Dnf::with_executable(fake.path());
+    let ripgrep = PackageName::new("ripgrep").unwrap();
+    let plugin = PackageName::new("ripgrep.plugin").unwrap();
+    assert!(!retry(|| dnf.is_installed(&ripgrep)).unwrap());
+    assert!(retry(|| dnf.is_installed(&plugin)).unwrap());
+}

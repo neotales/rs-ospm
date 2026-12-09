@@ -105,3 +105,19 @@ fn jbang_app_operations_and_parsing() {
     let hi = PackageName::new("vaelget-hi").unwrap();
     assert!(retry(|| plain_jbang.is_installed(&hi)).unwrap());
 }
+
+#[test]
+fn jbang_app_ref_rejects_unsafe_urls_unc_paths_and_exclamation() {
+    for bad in [
+        "http://example.test/app.java",
+        "https://user:pass@example.test/app.java",
+        "https://",
+        r"\\server\share\app.java",
+        "//server/share/app.java",
+        "hello!world",
+    ] {
+        assert!(JbangAppRef::new(bad).is_err(), "{bad:?} should be rejected");
+    }
+    assert!(JbangAppRef::new("https://example.test/app.java").is_ok());
+    assert!(JbangAppRef::new("org.example:tool:1.0.0").is_ok());
+}

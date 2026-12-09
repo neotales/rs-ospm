@@ -301,7 +301,7 @@ impl ScriptSource {
             .strip_prefix("https://")
             .ok_or(InvalidScript::UnsupportedScheme)?;
         let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-        if authority.is_empty() {
+        if authority.is_empty() || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
             return Err(InvalidScript::Url);
         }
         if authority.contains('@') {

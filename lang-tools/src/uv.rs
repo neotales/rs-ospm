@@ -7,14 +7,16 @@ use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::process::{ExitStatus, Stdio};
+use std::process::ExitStatus;
 
 use neotales_exec::{Command, Output};
 use neotales_ospm_core::{
     ActionOptions, Install, IsInstalled, List, Package, PackageName, QueryOptions, Remove, Update,
 };
 
-use crate::exec_err_to_io;
+use crate::{
+    bound_capture, bound_status, sanitize_stderr, validate_cli_flags_str, windows_argument_is_safe,
+};
 
 /// Failure while invoking `uv tool`.
 #[derive(Debug)]
@@ -110,16 +112,16 @@ impl UvTool {
     }
 
     fn run_tool(&self, subcommand: &str, flags: &[String], target: &str) -> Result<(), UvError> {
-        let output = self
-            .command()
-            .args(["tool", subcommand])
-            .args(flags)
-            .arg(target)
-            .stdin(Stdio::inherit())
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::piped())
-            .exec()
-            .map_err(|err| UvError::Io(exec_err_to_io(err)))?;
+        validate_cli_flags_str(flags).map_err(|msg| {
+            UvError::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, msg))
+        })?;
+        let output = bound_status(
+            self.command()
+                .args(["tool", subcommand])
+                .args(flags)
+                .arg(target),
+        )
+        .map_err(UvError::Io)?;
         check(output)
     }
 }
@@ -156,6 +158,9 @@ impl Remove for UvTool {
         if let Some(key) = options.extra.keys().next() {
             return Err(UvError::UnsupportedOption(key.clone()));
         }
+        if options.version.is_some() {
+            return Err(UvError::UnsupportedOption("version".into()));
+        }
         self.run_tool("uninstall", &options.flags, package.as_str())
     }
 }
@@ -171,6 +176,9 @@ impl Update for UvTool {
         if let Some(key) = options.extra.keys().next() {
             return Err(UvError::UnsupportedOption(key.clone()));
         }
+        if options.version.is_some() {
+            return Err(UvError::UnsupportedOption("version".into()));
+        }
         self.run_tool("upgrade", &options.flags, package.as_str())
     }
 }
@@ -183,15 +191,17 @@ impl List for UvTool {
             return Err(UvError::UnsupportedOption(key.clone()));
         }
         validate_query(query, true)?;
-        let output = self
-            .command()
-            .args(["tool", "list"])
-            .args(&options.flags)
-            .env("NO_COLOR", "1")
-            .env("LC_ALL", "C")
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|err| UvError::Io(exec_err_to_io(err)))?;
+        validate_cli_flags_str(&options.flags).map_err(|msg| {
+            UvError::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, msg))
+        })?;
+        let output = bound_capture(
+            self.command()
+                .args(["tool", "list"])
+                .args(&options.flags)
+                .env("NO_COLOR", "1")
+                .env("LC_ALL", "C"),
+        )
+        .map_err(UvError::Io)?;
         let stdout = check_capture(output)?;
         Ok(parse_uv_tool_list(
             &stdout,
@@ -254,9 +264,10 @@ fn validate_query(query: &str, allow_empty: bool) -> Result<(), UvError> {
     }
     if query.len() > 256
         || query.starts_with('-')
+        || !windows_argument_is_safe(query)
         || query
             .chars()
-            .any(|c| c == '\0' || c.is_control() || "&|^%<>\"`;$".contains(c))
+            .any(|c| c == '\0' || c.is_control() || "&|^%<>\"`;$!".contains(c))
     {
         return Err(UvError::InvalidQuery);
     }
@@ -320,7 +331,7 @@ fn check(output: Output) -> Result<(), UvError> {
     } else {
         Err(UvError::CommandFailed {
             status: output.status,
-            stderr: output.stderr,
+            stderr: sanitize_stderr(&output.stderr),
         })
     }
 }
@@ -329,7 +340,7 @@ fn check_capture(output: Output) -> Result<String, UvError> {
     if !output.status.success() {
         return Err(UvError::CommandFailed {
             status: output.status,
-            stderr: output.stderr,
+            stderr: sanitize_stderr(&output.stderr),
         });
     }
     String::from_utf8(output.stdout).map_err(|_| UvError::InvalidOutput)

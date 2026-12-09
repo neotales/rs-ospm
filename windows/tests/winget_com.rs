@@ -1,11 +1,13 @@
 //! Unit tests for `neotales-ospm-winget` COM identifiers and error classification.
 
 #![cfg(feature = "winget-native")]
+#[cfg(not(windows))]
+use neotales_ospm_windows::winget::WingetNative;
 use neotales_ospm_windows::winget::{
     CLSID_CREATE_COMPOSITE_PACKAGE_CATALOG_OPTIONS, CLSID_FIND_PACKAGES_OPTIONS,
     CLSID_INSTALL_OPTIONS, CLSID_PACKAGE_MANAGER, CLSID_PACKAGE_MANAGER_PREVIEW,
     CLSID_PACKAGE_MATCH_FILTER, CLSID_UNINSTALL_OPTIONS, Guid, IID_IINSPECTABLE, IID_IUNKNOWN,
-    WingetComError, WingetNative, provider_id,
+    WingetComError, provider_id,
 };
 
 #[test]

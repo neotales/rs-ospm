@@ -14,7 +14,7 @@ use neotales_ospm_core::{
     Search, Update, UpdateSources,
 };
 
-use crate::exec_err_to_io;
+use crate::{bound_capture, bound_status, exec_err_to_io, validate_cli_flags};
 
 /// Failure while invoking the APT command-line fallback.
 #[derive(Debug)]
@@ -148,12 +148,14 @@ impl Apt {
     }
 
     fn interactive(&self, command: Command) -> Result<(), PackageError> {
-        let output = command
-            .stdin(Stdio::inherit())
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::piped())
-            .exec()
-            .map_err(|err| PackageError::Io(exec_err_to_io(err)))?;
+        let output = bound_status(
+            command
+                .stdin(Stdio::inherit())
+                .stdout(Stdio::inherit())
+                .stderr(Stdio::piped()),
+        )
+        .exec()
+        .map_err(|err| PackageError::Io(exec_err_to_io(err)))?;
         check(output)
     }
 }
@@ -261,8 +263,7 @@ impl InstallFile for Apt {
 }
 
 fn text_output(command: Command) -> Result<String, PackageError> {
-    let output = command
-        .env("LC_ALL", "C")
+    let output = bound_capture(command.env("LC_ALL", "C"))
         .output()
         .map_err(|err| PackageError::Io(exec_err_to_io(err)))?;
     if !output.status.success() {
@@ -339,15 +340,18 @@ impl Search for Apt {
         if names.is_empty() {
             return Ok(Vec::new());
         }
-        let mut command = Command::new(&self.apt_cache);
-        if options.version.is_none() {
-            command = command.arg("--no-all-versions");
+        let mut packages = Vec::new();
+        for chunk in names.chunks(128) {
+            let mut command = Command::new(&self.apt_cache);
+            if options.version.is_none() {
+                command = command.arg("--no-all-versions");
+            }
+            command = command
+                .args(["show", "--"])
+                .args(chunk.iter().map(PackageName::as_str));
+            let details = text_output(command)?;
+            packages.extend(parse_details(&details)?);
         }
-        command = command
-            .args(["show", "--"])
-            .args(names.iter().map(PackageName::as_str));
-        let details = text_output(command)?;
-        let mut packages = parse_details(&details)?;
         if let Some(version) = &options.version {
             packages.retain(|package| &package.version == version);
         }
@@ -359,12 +363,21 @@ fn validate_options(options: &QueryOptions) -> Result<(), PackageError> {
     if let Some(key) = options.extra.keys().next() {
         return Err(PackageError::UnsupportedOption(key.clone()));
     }
+    if !validate_cli_flags(&options.flags) {
+        return Err(PackageError::InvalidQuery);
+    }
     Ok(())
 }
 
 fn validate_action_options(options: &ActionOptions) -> Result<(), PackageError> {
     if let Some(key) = options.extra.keys().next() {
         return Err(PackageError::UnsupportedOption(key.clone()));
+    }
+    if options.version.is_some() {
+        return Err(PackageError::UnsupportedOption("version".to_owned()));
+    }
+    if !validate_cli_flags(&options.flags) {
+        return Err(PackageError::InvalidQuery);
     }
     Ok(())
 }
@@ -382,7 +395,8 @@ fn parse_details(details: &str) -> Result<Vec<Package>, PackageError> {
             if line.starts_with([' ', '\t']) {
                 continue;
             }
-            let (key, value) = line.split_once(": ").ok_or(PackageError::InvalidOutput)?;
+            let (key, raw_value) = line.split_once(':').ok_or(PackageError::InvalidOutput)?;
+            let value = raw_value.trim_start();
             match key {
                 "Package" => name = Some(value.to_owned()),
                 "Version" => version = Some(value.to_owned()),

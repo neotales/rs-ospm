@@ -7,12 +7,12 @@ use std::error::Error;
 use std::ffi::OsStr;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::process::{ExitStatus, Stdio};
+use std::process::ExitStatus;
 
 use neotales_exec::{Command, Output};
 use neotales_ospm_core::{Package, PackageName};
 
-use crate::exec_err_to_io;
+use crate::{bound_capture, bound_status, sanitize_stderr, validate_cli_flags_os};
 
 /// Validated Mint repository package reference (`owner/repo[@version]`).
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -167,16 +167,20 @@ impl Mint {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
-        let output = self
-            .command()
-            .arg("install")
-            .args(flags)
-            .arg(package.as_str())
-            .stdin(Stdio::inherit())
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::piped())
-            .exec()
-            .map_err(|err| MintError::Io(exec_err_to_io(err)))?;
+        let flags: Vec<std::ffi::OsString> = flags
+            .into_iter()
+            .map(|s| s.as_ref().to_os_string())
+            .collect();
+        validate_cli_flags_os(&flags).map_err(|msg| {
+            MintError::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, msg))
+        })?;
+        let output = bound_status(
+            self.command()
+                .arg("install")
+                .args(&flags)
+                .arg(package.as_str()),
+        )
+        .map_err(MintError::Io)?;
         check(output)
     }
 
@@ -195,28 +199,27 @@ impl Mint {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
-        let output = self
-            .command()
-            .arg("uninstall")
-            .args(flags)
-            .arg(package.as_str())
-            .stdin(Stdio::inherit())
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::piped())
-            .exec()
-            .map_err(|err| MintError::Io(exec_err_to_io(err)))?;
+        let flags: Vec<std::ffi::OsString> = flags
+            .into_iter()
+            .map(|s| s.as_ref().to_os_string())
+            .collect();
+        validate_cli_flags_os(&flags).map_err(|msg| {
+            MintError::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, msg))
+        })?;
+        let output = bound_status(
+            self.command()
+                .arg("uninstall")
+                .args(&flags)
+                .arg(package.as_str()),
+        )
+        .map_err(MintError::Io)?;
         check(output)
     }
 
     /// Lists installed Mint packages (`mint list`).
     pub fn list(&self) -> Result<Vec<Package>, MintError> {
-        let output = self
-            .command()
-            .arg("list")
-            .env("LC_ALL", "C")
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|err| MintError::Io(exec_err_to_io(err)))?;
+        let output =
+            bound_capture(self.command().arg("list").env("LC_ALL", "C")).map_err(MintError::Io)?;
         let stdout = check_capture(output)?;
         Ok(parse_mint_list(&stdout))
     }
@@ -235,34 +238,57 @@ impl Mint {
 }
 
 fn parse_mint_list(stdout: &str) -> Vec<Package> {
-    let mut pkgs: Vec<Package> = Vec::new();
+    let mut pkgs: Vec<(Package, bool)> = Vec::new();
     for line in stdout.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with("Installed packages:") {
             continue;
         }
-        if (line.starts_with("  ") || line.starts_with('\t'))
-            && let Some(last) = pkgs.last_mut()
+        if (line.starts_with(char::is_whitespace) || trimmed.starts_with("- "))
+            && let Some((last, has_active)) = pkgs.last_mut()
         {
-            let ver = trimmed
-                .strip_prefix('-')
-                .unwrap_or(trimmed)
+            let rest = trimmed.strip_prefix('-').unwrap_or(trimmed).trim();
+            let is_active = rest
+                .split_whitespace()
+                .any(|tok| tok == "*" || tok.ends_with('*'));
+            let ver = rest
                 .split_whitespace()
                 .next()
                 .unwrap_or("")
+                .trim_end_matches('*')
                 .trim();
-            if !ver.is_empty() && last.version.is_empty() {
+            if !ver.is_empty() && ((is_active && !*has_active) || last.version.is_empty()) {
                 last.version = ver.to_owned();
+                if is_active {
+                    *has_active = true;
+                }
             }
             continue;
         }
-        pkgs.push(Package {
-            name: trimmed.to_owned(),
-            version: String::new(),
-            metadata: BTreeMap::new(),
-        });
+        if let Some((name, version)) = trimmed.split_once('@')
+            && !name.trim().is_empty()
+            && !version.trim().is_empty()
+        {
+            pkgs.push((
+                Package {
+                    name: name.trim().to_owned(),
+                    version: version.trim().to_owned(),
+                    metadata: BTreeMap::new(),
+                },
+                false,
+            ));
+            continue;
+        }
+        pkgs.push((
+            Package {
+                name: trimmed.to_owned(),
+                version: String::new(),
+                metadata: BTreeMap::new(),
+            },
+            false,
+        ));
     }
-    pkgs
+    pkgs.into_iter().map(|(pkg, _)| pkg).collect()
 }
 
 fn check(output: Output) -> Result<(), MintError> {
@@ -271,7 +297,7 @@ fn check(output: Output) -> Result<(), MintError> {
     } else {
         Err(MintError::CommandFailed {
             status: output.status,
-            stderr: output.stderr,
+            stderr: sanitize_stderr(&output.stderr),
         })
     }
 }
@@ -280,7 +306,7 @@ fn check_capture(output: Output) -> Result<String, MintError> {
     if !output.status.success() {
         return Err(MintError::CommandFailed {
             status: output.status,
-            stderr: output.stderr,
+            stderr: sanitize_stderr(&output.stderr),
         });
     }
     String::from_utf8(output.stdout).map_err(|_| MintError::InvalidOutput)

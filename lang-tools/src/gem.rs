@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::process::{ExitStatus, Stdio};
+use std::process::ExitStatus;
 
 use neotales_exec::{Command, Output};
 use neotales_ospm_core::{
@@ -11,7 +11,9 @@ use neotales_ospm_core::{
     Update,
 };
 
-use crate::exec_err_to_io;
+use crate::{
+    bound_capture, bound_status, sanitize_stderr, validate_cli_flags_str, windows_argument_is_safe,
+};
 
 /// Failure while invoking RubyGems (`gem`).
 #[derive(Debug)]
@@ -115,14 +117,11 @@ impl Gem {
     }
 
     fn text_output(&self, args: &[&str], flags: &[String]) -> Result<String, GemError> {
-        let output = self
-            .command()
-            .args(args)
-            .args(flags)
-            .env("LC_ALL", "C")
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|err| GemError::Io(exec_err_to_io(err)))?;
+        validate_cli_flags_str(flags).map_err(|msg| {
+            GemError::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, msg))
+        })?;
+        let output = bound_capture(self.command().args(args).args(flags).env("LC_ALL", "C"))
+            .map_err(GemError::Io)?;
         check_capture(output)
     }
 }
@@ -138,6 +137,9 @@ impl Install for Gem {
         if let Some(key) = options.extra.keys().next() {
             return Err(GemError::UnsupportedOption(key.clone()));
         }
+        validate_cli_flags_str(&options.flags).map_err(|msg| {
+            GemError::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, msg))
+        })?;
         let mut cmd = self.command().arg("install");
         if self.user_install {
             cmd = cmd.arg("--user-install");
@@ -147,16 +149,8 @@ impl Install for Gem {
             validate_version(version)?;
             cmd = cmd.args(["-v", version]);
         }
-        cmd = cmd
-            .args(&options.flags)
-            .arg(package.as_str())
-            .stdin(Stdio::inherit())
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::piped());
-        check(
-            cmd.exec()
-                .map_err(|err| GemError::Io(exec_err_to_io(err)))?,
-        )
+        cmd = cmd.args(&options.flags).arg(package.as_str());
+        check(bound_status(cmd).map_err(GemError::Io)?)
     }
 }
 
@@ -171,16 +165,19 @@ impl Remove for Gem {
         if let Some(key) = options.extra.keys().next() {
             return Err(GemError::UnsupportedOption(key.clone()));
         }
-        let output = self
-            .command()
-            .args(["uninstall", "--all", "--executables"])
-            .args(&options.flags)
-            .arg(package.as_str())
-            .stdin(Stdio::inherit())
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::piped())
-            .exec()
-            .map_err(|err| GemError::Io(exec_err_to_io(err)))?;
+        if options.version.is_some() {
+            return Err(GemError::UnsupportedOption("version".into()));
+        }
+        validate_cli_flags_str(&options.flags).map_err(|msg| {
+            GemError::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, msg))
+        })?;
+        let output = bound_status(
+            self.command()
+                .args(["uninstall", "--all", "--executables"])
+                .args(&options.flags)
+                .arg(package.as_str()),
+        )
+        .map_err(GemError::Io)?;
         check(output)
     }
 }
@@ -196,6 +193,12 @@ impl Update for Gem {
         if let Some(key) = options.extra.keys().next() {
             return Err(GemError::UnsupportedOption(key.clone()));
         }
+        if options.version.is_some() {
+            return Err(GemError::UnsupportedOption("version".into()));
+        }
+        validate_cli_flags_str(&options.flags).map_err(|msg| {
+            GemError::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, msg))
+        })?;
         let mut cmd = self.command().arg("update");
         if self.user_install {
             cmd = cmd.arg("--user-install");
@@ -203,14 +206,8 @@ impl Update for Gem {
         cmd = cmd
             .arg("--no-document")
             .args(&options.flags)
-            .arg(package.as_str())
-            .stdin(Stdio::inherit())
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::piped());
-        check(
-            cmd.exec()
-                .map_err(|err| GemError::Io(exec_err_to_io(err)))?,
-        )
+            .arg(package.as_str());
+        check(bound_status(cmd).map_err(GemError::Io)?)
     }
 }
 
@@ -274,9 +271,10 @@ fn validate_query(query: &str, allow_empty: bool) -> Result<(), GemError> {
     }
     if query.len() > 256
         || query.starts_with('-')
+        || !windows_argument_is_safe(query)
         || query
             .chars()
-            .any(|c| c == '\0' || c.is_control() || "&|^%<>\"`;$".contains(c))
+            .any(|c| c == '\0' || c.is_control() || "&|^%<>\"`;$!".contains(c))
     {
         return Err(GemError::InvalidQuery);
     }
@@ -296,24 +294,29 @@ fn parse_gem_list(stdout: &str, query: &str, wanted_ver: Option<&str>) -> Vec<Pa
         };
         let name = name_part.trim();
         let inner = rest.strip_suffix(')').unwrap_or(rest).trim();
-        let first_ver = inner
-            .split(',')
-            .next()
-            .unwrap_or("")
-            .trim()
-            .strip_prefix("default:")
-            .unwrap_or_else(|| inner.split(',').next().unwrap_or(""))
-            .trim()
-            .to_owned();
         if !q_lower.is_empty() && !name.to_ascii_lowercase().contains(&q_lower) {
             continue;
         }
-        if wanted_ver.is_some_and(|w| w != first_ver) {
-            continue;
-        }
+        let mut versions = inner
+            .split(',')
+            .map(|part| {
+                let token = part.trim();
+                token.strip_prefix("default:").unwrap_or(token).trim()
+            })
+            .filter(|v| !v.is_empty());
+        let first_ver = versions.clone().next().unwrap_or("");
+        let version = match wanted_ver {
+            Some(wanted) => {
+                if !versions.any(|v| v == wanted) {
+                    continue;
+                }
+                wanted.to_owned()
+            }
+            None => first_ver.to_owned(),
+        };
         pkgs.push(Package {
             name: name.to_owned(),
-            version: first_ver,
+            version,
             metadata: BTreeMap::new(),
         });
     }
@@ -326,7 +329,7 @@ fn check(output: Output) -> Result<(), GemError> {
     } else {
         Err(GemError::CommandFailed {
             status: output.status,
-            stderr: output.stderr,
+            stderr: sanitize_stderr(&output.stderr),
         })
     }
 }
@@ -335,7 +338,7 @@ fn check_capture(output: Output) -> Result<String, GemError> {
     if !output.status.success() {
         return Err(GemError::CommandFailed {
             status: output.status,
-            stderr: output.stderr,
+            stderr: sanitize_stderr(&output.stderr),
         });
     }
     String::from_utf8(output.stdout).map_err(|_| GemError::InvalidOutput)

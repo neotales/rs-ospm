@@ -117,4 +117,12 @@ fn gem_operations_and_parsing() {
     let hits = retry(|| gem.search("colorize", &QueryOptions::default())).unwrap();
     assert_eq!(fake.args(), vec!["search", "--remote", "colorize"]);
     assert_eq!(hits.len(), 2);
+
+    let multi_fake = FakeBin::new("rake (2.0.0, default: 1.0.0)\n");
+    let multi_gem = Gem::with_executable(multi_fake.path());
+    let secondary =
+        retry(|| multi_gem.list("rake", &QueryOptions::default().with_version("1.0.0"))).unwrap();
+    assert_eq!(secondary.len(), 1);
+    assert_eq!(secondary[0].name, "rake");
+    assert_eq!(secondary[0].version, "1.0.0");
 }

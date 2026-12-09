@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::process::{ExitStatus, Stdio};
+use std::process::ExitStatus;
 
 use neotales_exec::{Command, Output};
 use neotales_ospm_core::{
@@ -11,7 +11,9 @@ use neotales_ospm_core::{
 };
 use serde_json::Value;
 
-use crate::exec_err_to_io;
+use crate::{
+    bound_capture, bound_status, sanitize_stderr, validate_cli_flags_str, windows_argument_is_safe,
+};
 
 /// Failure while invoking Spinel `rv tool`.
 #[derive(Debug)]
@@ -107,17 +109,17 @@ impl RvTool {
     }
 
     fn run_tool(&self, args: &[&str], flags: &[String], target: &str) -> Result<(), RvError> {
-        let output = self
-            .command()
-            .arg("tool")
-            .args(args)
-            .args(flags)
-            .arg(target)
-            .stdin(Stdio::inherit())
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::piped())
-            .exec()
-            .map_err(|err| RvError::Io(exec_err_to_io(err)))?;
+        validate_cli_flags_str(flags).map_err(|msg| {
+            RvError::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, msg))
+        })?;
+        let output = bound_status(
+            self.command()
+                .arg("tool")
+                .args(args)
+                .args(flags)
+                .arg(target),
+        )
+        .map_err(RvError::Io)?;
         check(output)
     }
 }
@@ -154,6 +156,9 @@ impl Remove for RvTool {
         if let Some(key) = options.extra.keys().next() {
             return Err(RvError::UnsupportedOption(key.clone()));
         }
+        if options.version.is_some() {
+            return Err(RvError::UnsupportedOption("version".into()));
+        }
         self.run_tool(&["uninstall"], &options.flags, package.as_str())
     }
 }
@@ -166,15 +171,17 @@ impl List for RvTool {
             return Err(RvError::UnsupportedOption(key.clone()));
         }
         validate_query(query, true)?;
-        let output = self
-            .command()
-            .args(["tool", "list", "--format", "json"])
-            .args(&options.flags)
-            .env("NO_COLOR", "1")
-            .env("LC_ALL", "C")
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|err| RvError::Io(exec_err_to_io(err)))?;
+        validate_cli_flags_str(&options.flags).map_err(|msg| {
+            RvError::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, msg))
+        })?;
+        let output = bound_capture(
+            self.command()
+                .args(["tool", "list", "--format", "json"])
+                .args(&options.flags)
+                .env("NO_COLOR", "1")
+                .env("LC_ALL", "C"),
+        )
+        .map_err(RvError::Io)?;
         let stdout = check_capture(output)?;
         Ok(parse_rv_tool_list(
             &stdout,
@@ -218,9 +225,10 @@ fn validate_query(query: &str, allow_empty: bool) -> Result<(), RvError> {
     }
     if query.len() > 256
         || query.starts_with('-')
+        || !windows_argument_is_safe(query)
         || query
             .chars()
-            .any(|c| c == '\0' || c.is_control() || "&|^%<>\"`;$".contains(c))
+            .any(|c| c == '\0' || c.is_control() || "&|^%<>\"`;$!".contains(c))
     {
         return Err(RvError::InvalidQuery);
     }
@@ -334,7 +342,7 @@ fn check(output: Output) -> Result<(), RvError> {
     } else {
         Err(RvError::CommandFailed {
             status: output.status,
-            stderr: output.stderr,
+            stderr: sanitize_stderr(&output.stderr),
         })
     }
 }
@@ -343,7 +351,7 @@ fn check_capture(output: Output) -> Result<String, RvError> {
     if !output.status.success() {
         return Err(RvError::CommandFailed {
             status: output.status,
-            stderr: output.stderr,
+            stderr: sanitize_stderr(&output.stderr),
         });
     }
     String::from_utf8(output.stdout).map_err(|_| RvError::InvalidOutput)

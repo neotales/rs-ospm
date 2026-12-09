@@ -4,7 +4,7 @@ use std::error::Error;
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{ExitStatus, Stdio};
+use std::process::ExitStatus;
 
 use neotales_exec::{Command, Output};
 use neotales_ospm_core::{
@@ -12,7 +12,9 @@ use neotales_ospm_core::{
     UpdateSources,
 };
 
-use crate::exec_err_to_io;
+use crate::{
+    bound_capture, bound_status, sanitize_stderr, validate_cli_flags_str, windows_argument_is_safe,
+};
 
 /// Failure while invoking Haskell `cabal`.
 #[derive(Debug)]
@@ -132,23 +134,24 @@ impl Cabal {
         if let Some(key) = options.extra.keys().next() {
             return Err(CabalError::UnsupportedOption(key.clone()));
         }
+        validate_cli_flags_str(&options.flags).map_err(|msg| {
+            CabalError::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, msg))
+        })?;
         let mut cmd = self.command().arg("install");
         if let Some(dir) = &self.install_dir {
+            if dir.as_os_str().is_empty() {
+                return Err(CabalError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "install_dir must not be empty",
+                )));
+            }
             cmd = cmd.arg(format!("--installdir={}", dir.display()));
         }
         if self.overwrite_always {
             cmd = cmd.arg("--overwrite-policy=always");
         }
-        cmd = cmd
-            .args(&options.flags)
-            .arg(spec)
-            .stdin(Stdio::inherit())
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::piped());
-        check(
-            cmd.exec()
-                .map_err(|err| CabalError::Io(exec_err_to_io(err)))?,
-        )
+        cmd = cmd.args(&options.flags).arg(spec);
+        check(bound_status(cmd).map_err(CabalError::Io)?)
     }
 }
 
@@ -177,15 +180,14 @@ impl UpdateSources for Cabal {
         if let Some(key) = options.extra.keys().next() {
             return Err(CabalError::UnsupportedOption(key.clone()));
         }
-        let output = self
-            .command()
-            .arg("update")
-            .args(&options.flags)
-            .stdin(Stdio::inherit())
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::piped())
-            .exec()
-            .map_err(|err| CabalError::Io(exec_err_to_io(err)))?;
+        if options.version.is_some() {
+            return Err(CabalError::UnsupportedOption("version".into()));
+        }
+        validate_cli_flags_str(&options.flags).map_err(|msg| {
+            CabalError::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, msg))
+        })?;
+        let output = bound_status(self.command().arg("update").args(&options.flags))
+            .map_err(CabalError::Io)?;
         check(output)
     }
 }
@@ -198,15 +200,17 @@ impl Search for Cabal {
             return Err(CabalError::UnsupportedOption(key.clone()));
         }
         validate_query(query, false)?;
-        let output = self
-            .command()
-            .args(["list", "--simple-output"])
-            .args(&options.flags)
-            .arg(query)
-            .env("LC_ALL", "C")
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|err| CabalError::Io(exec_err_to_io(err)))?;
+        validate_cli_flags_str(&options.flags).map_err(|msg| {
+            CabalError::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, msg))
+        })?;
+        let output = bound_capture(
+            self.command()
+                .args(["list", "--simple-output"])
+                .args(&options.flags)
+                .arg(query)
+                .env("LC_ALL", "C"),
+        )
+        .map_err(CabalError::Io)?;
         let stdout = check_capture(output)?;
         Ok(parse_simple_list(&stdout, options.version.as_deref()))
     }
@@ -231,6 +235,9 @@ impl List for Cabal {
         let mut pkgs = Vec::new();
         for entry in fs::read_dir(dir).map_err(CabalError::Io)? {
             let entry = entry.map_err(CabalError::Io)?;
+            if entry.path().is_dir() {
+                continue;
+            }
             let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
                 continue;
             };
@@ -279,9 +286,10 @@ fn validate_query(query: &str, allow_empty: bool) -> Result<(), CabalError> {
     }
     if query.len() > 256
         || query.starts_with('-')
+        || !windows_argument_is_safe(query)
         || query
             .chars()
-            .any(|c| c == '\0' || c.is_control() || "&|^%<>\"`;$".contains(c))
+            .any(|c| c == '\0' || c.is_control() || "&|^%<>\"`;$!".contains(c))
     {
         return Err(CabalError::InvalidQuery);
     }
@@ -318,7 +326,7 @@ fn check(output: Output) -> Result<(), CabalError> {
     } else {
         Err(CabalError::CommandFailed {
             status: output.status,
-            stderr: output.stderr,
+            stderr: sanitize_stderr(&output.stderr),
         })
     }
 }
@@ -327,7 +335,7 @@ fn check_capture(output: Output) -> Result<String, CabalError> {
     if !output.status.success() {
         return Err(CabalError::CommandFailed {
             status: output.status,
-            stderr: output.stderr,
+            stderr: sanitize_stderr(&output.stderr),
         });
     }
     String::from_utf8(output.stdout).map_err(|_| CabalError::InvalidOutput)

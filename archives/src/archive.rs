@@ -7,13 +7,23 @@ use std::fs::File;
 use std::io::{self, Read, Seek, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitStatus;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use globset::{Glob, GlobMatcher};
 use neotales_exec::Command;
-use regex::Regex;
+use regex::{Regex, RegexBuilder};
 use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
+
+/// Maximum memory budget for the XZ/LZMA2 stream decoder (128 MiB).
+const MAX_XZ_DECODER_MEM: u64 = 128 * 1024 * 1024;
+/// Maximum number of entries allowed in one ZIP archive.
+const MAX_ZIP_ENTRIES: usize = 65_536;
+/// Maximum compiled regex NFA and DFA size for archive selection patterns.
+const MAX_REGEX_BYTES: usize = 64 * 1024;
+/// Maximum number of HTTPS redirects followed for one download.
+const MAX_REDIRECTS: usize = 10;
 
 /// Maximum compressed download size in bytes.
 pub const DEFAULT_DOWNLOAD_LIMIT: u64 = 512 * 1024 * 1024;
@@ -295,7 +305,10 @@ impl Matcher {
             Selector::Glob(pattern) => Glob::new(pattern)
                 .map(|x| Self::Glob(x.compile_matcher()))
                 .map_err(|e| InstallError::Pattern(e.to_string())),
-            Selector::Regex(pattern) => Regex::new(pattern)
+            Selector::Regex(pattern) => RegexBuilder::new(pattern)
+                .size_limit(MAX_REGEX_BYTES)
+                .dfa_size_limit(MAX_REGEX_BYTES)
+                .build()
                 .map(Self::Regex)
                 .map_err(|e| InstallError::Pattern(e.to_string())),
         }
@@ -336,7 +349,11 @@ fn normalize_selector(selector: &Selector) -> Selector {
                 .strip_suffix(r"\.exe")
                 .or_else(|| pattern.strip_suffix(".exe"));
             match stripped {
-                Some(stripped) if !stripped.is_empty() && Glob::new(stripped).is_ok() => {
+                Some(stripped)
+                    if !stripped.is_empty()
+                        && !stripped.ends_with(['/', '*', '?'])
+                        && Glob::new(stripped).is_ok() =>
+                {
                     Selector::Glob(stripped.to_owned())
                 }
                 _ => selector.clone(),
@@ -365,6 +382,20 @@ struct ScanBudget(Cell<u64>);
 impl ScanBudget {
     fn new(bytes: u64) -> Self {
         Self(Cell::new(bytes))
+    }
+
+    fn charge(&self, bytes: u64) -> Result<(), InstallError> {
+        let remaining = self.budget_remaining();
+        if bytes > remaining {
+            self.0.set(0);
+            return Err(InstallError::ScanLimit);
+        }
+        self.0.set(remaining - bytes);
+        Ok(())
+    }
+
+    fn budget_remaining(&self) -> u64 {
+        self.0.get()
     }
 }
 
@@ -442,27 +473,176 @@ impl<R: Read> Read for LimitedReader<'_, R> {
     }
 }
 
-fn validate_name(name: &str) -> Result<&str, InstallError> {
+fn is_reserved_windows_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name);
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+pub(crate) fn is_safe_filename(name: &str) -> bool {
     let mut components = Path::new(name).components();
-    match (components.next(), components.next()) {
+    matches!(
+        (components.next(), components.next()),
         (Some(Component::Normal(_)), None)
-            if !name.contains(['/', '\\', ':']) && name != "." && name != ".." =>
-        {
-            Ok(name)
-        }
-        _ => Err(InstallError::Invalid(
+    ) && !name.contains(['/', '\\', ':', '\0'])
+        && !name.chars().any(char::is_control)
+        && name != "."
+        && name != ".."
+        && !name.ends_with(['.', ' '])
+        && !is_reserved_windows_name(name)
+}
+
+fn validate_name(name: &str) -> Result<&str, InstallError> {
+    if is_safe_filename(name) {
+        Ok(name)
+    } else {
+        Err(InstallError::Invalid(
             "destination must be a single filename",
-        )),
+        ))
     }
 }
 
-fn validate_digest(digest: &str) -> Result<String, InstallError> {
-    if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+fn validate_digest(digest: &str) -> Result<[u8; 32], InstallError> {
+    let bytes = digest.as_bytes();
+    if bytes.len() != 64 || !bytes.iter().all(u8::is_ascii_hexdigit) {
         return Err(InstallError::Invalid(
             "SHA-256 must be 64 hexadecimal characters",
         ));
     }
-    Ok(digest.to_ascii_lowercase())
+    let mut out = [0u8; 32];
+    for (i, slot) in out.iter_mut().enumerate() {
+        let hi = hex_nibble(bytes[i * 2]);
+        let lo = hex_nibble(bytes[i * 2 + 1]);
+        *slot = (hi << 4) | lo;
+    }
+    Ok(out)
+}
+
+const fn hex_nibble(byte: u8) -> u8 {
+    match byte {
+        b'0'..=b'9' => byte - b'0',
+        b'a'..=b'f' => byte - b'a' + 10,
+        b'A'..=b'F' => byte - b'A' + 10,
+        _ => 0,
+    }
+}
+
+fn constant_time_eq_32(a: &[u8], b: &[u8; 32]) -> bool {
+    if a.len() != 32 {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn is_forbidden_ipv4(ip: std::net::Ipv4Addr, allow_loopback: bool) -> bool {
+    let o = ip.octets();
+    let is_cgnat = o[0] == 100 && (o[1] & 0b1100_0000) == 64;
+    if ip.is_loopback() {
+        return !allow_loopback;
+    }
+    ip.is_private()
+        || ip.is_link_local()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || ip.is_broadcast()
+        || ip.is_documentation()
+        || is_cgnat
+}
+
+fn is_forbidden_ip(ip: std::net::IpAddr, allow_loopback: bool) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => is_forbidden_ipv4(v4, allow_loopback),
+        std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_forbidden_ipv4(v4, allow_loopback);
+            }
+            if v6.is_loopback() {
+                return !allow_loopback;
+            }
+            let seg0 = v6.segments()[0];
+            let is_ula = (seg0 & 0xfe00) == 0xfc00;
+            let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+            v6.is_unspecified() || v6.is_multicast() || is_ula || is_link_local
+        }
+    }
+}
+
+pub(crate) fn validate_https_url(url: &reqwest::Url, allow_loopback: bool) -> bool {
+    if url.scheme() != "https"
+        || url.cannot_be_a_base()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    if host.is_empty() {
+        return false;
+    }
+    let bare_ip = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    if let Ok(ip) = bare_ip.parse::<std::net::IpAddr>() {
+        return !is_forbidden_ip(ip, allow_loopback);
+    }
+    allow_loopback
+        || (!host.eq_ignore_ascii_case("localhost")
+            && !host.to_ascii_lowercase().ends_with(".localhost"))
+}
+
+fn shared_https_client() -> Result<&'static reqwest::blocking::Client, InstallError> {
+    static CLIENT: OnceLock<Result<reqwest::blocking::Client, String>> = OnceLock::new();
+    match CLIENT.get_or_init(|| {
+        reqwest::blocking::Client::builder()
+            .https_only(true)
+            .connect_timeout(Duration::from_secs(30))
+            .timeout(Duration::from_secs(300))
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                if attempt.previous().len() > MAX_REDIRECTS
+                    || !validate_https_url(attempt.url(), false)
+                {
+                    attempt.stop()
+                } else {
+                    attempt.follow()
+                }
+            }))
+            .build()
+            .map_err(|e| e.without_url().to_string())
+    }) {
+        Ok(client) => Ok(client),
+        Err(_) => Err(InstallError::Invalid("failed to initialize HTTPS client")),
+    }
 }
 
 /// Download over HTTPS, verify SHA-256, and install exactly one regular file.
@@ -477,25 +657,26 @@ pub fn install_https(url: &str, options: &InstallOptions) -> Result<PathBuf, Ins
     if parsed.scheme() != "https" {
         return Err(InstallError::Invalid("HTTPS is required"));
     }
+    if !validate_https_url(&parsed, false) {
+        return Err(InstallError::Invalid(
+            "HTTPS URL must not embed credentials or target private addresses",
+        ));
+    }
     validate_digest(&options.sha256)?;
-    let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(300))
-        .redirect(reqwest::redirect::Policy::custom(|attempt| {
-            if attempt.previous().len() >= 10 || attempt.url().scheme() != "https" {
-                attempt.stop()
-            } else {
-                attempt.follow()
-            }
-        }))
-        .build()
-        .map_err(InstallError::Http)?;
+    let client = shared_https_client()?;
     let response = client
         .get(parsed)
         .send()
         .and_then(reqwest::blocking::Response::error_for_status)
-        .map_err(InstallError::Http)?;
+        .map_err(|e| InstallError::Http(e.without_url()))?;
     if !response.status().is_success() {
         return Err(InstallError::Invalid("HTTPS redirect was not followed"));
+    }
+    if response
+        .content_length()
+        .is_some_and(|len| len > options.max_download_bytes)
+    {
+        return Err(InstallError::SizeLimit);
     }
     install_reader(response, options)
 }
@@ -531,15 +712,7 @@ pub fn install_reader(
         hasher.update(&buffer[..count]);
         archive.write_all(&buffer[..count])?;
     }
-    let actual: String =
-        hasher
-            .finalize()
-            .iter()
-            .fold(String::with_capacity(64), |mut hex, byte| {
-                let _ = std::fmt::Write::write_fmt(&mut hex, format_args!("{byte:02x}"));
-                hex
-            });
-    if actual != expected {
+    if !constant_time_eq_32(&hasher.finalize(), &expected) {
         return Err(InstallError::ChecksumMismatch);
     }
     archive.rewind()?;
@@ -579,17 +752,49 @@ fn install_inner(file: &mut File, options: &InstallOptions) -> Result<PathBuf, I
         };
         validate_name(name)?;
     }
-    // One budget covers every selection of this install, including the second
-    // scan performed for an archive-provided script.
     let scan = ScanBudget::new(options.max_scan_bytes);
-    // Validate and extract an explicitly requested script before touching the
-    // destination, so an unsafe or oversized script aborts the install.
-    let script = match &options.archive_script {
-        Some(script) => Some(prepare_script(file, options, script, &scan)?),
+    let mut staged = NamedTempFile::new_in(&options.target_dir)?;
+    let mut script_stage = match &options.archive_script {
+        Some(script) => {
+            #[cfg(not(unix))]
+            {
+                let _ = script;
+                return Err(InstallError::Invalid(
+                    "archive scripts are not supported on this platform",
+                ));
+            }
+            #[cfg(unix)]
+            {
+                let matcher = Matcher::new(&script.selector)?;
+                let dir = tempfile::TempDir::new()?;
+                let staged = NamedTempFile::new_in(dir.path())?;
+                Some((matcher, dir, staged))
+            }
+        }
         None => None,
     };
-    let mut staged = NamedTempFile::new_in(&options.target_dir)?;
-    let selected = select_member(file, options, &matcher, &mut staged, &scan)?;
+    let script_ref = script_stage.as_mut().map(|(m, _, f)| (&*m, f));
+    let selected = select_members(file, options, &matcher, &mut staged, script_ref, &scan)?;
+    let finalized_script = match script_stage {
+        Some((_, dir, mut script_staged)) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                script_staged
+                    .as_file()
+                    .set_permissions(std::fs::Permissions::from_mode(0o700))?;
+                validate_shebang(script_staged.as_file_mut())?;
+                script_staged.as_file().flush()?;
+                Some((dir, script_staged.into_temp_path()))
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = (dir, script_staged);
+                None
+            }
+        }
+        None => None,
+    };
     let name = options.rename.as_deref().unwrap_or(&selected);
     let name = if options.normalize_exe_suffix {
         strip_exe_suffix(name)
@@ -608,7 +813,7 @@ fn install_inner(file: &mut File, options: &InstallOptions) -> Result<PathBuf, I
     staged
         .persist_noclobber(&target)
         .map_err(|e| InstallError::Io(e.error))?;
-    if let (Some(script), Some((dir, staged))) = (&options.archive_script, script) {
+    if let (Some(script), Some((dir, staged))) = (&options.archive_script, finalized_script) {
         run_script(&dir, &staged, script, &target)?;
     }
     if let Some(command) = &options.post_install {
@@ -628,20 +833,22 @@ fn install_inner(file: &mut File, options: &InstallOptions) -> Result<PathBuf, I
     Ok(target)
 }
 
-fn select_member(
+fn select_members(
     file: &mut File,
     options: &InstallOptions,
     matcher: &Matcher,
     dest: &mut NamedTempFile,
+    script: Option<(&Matcher, &mut NamedTempFile)>,
     scan: &ScanBudget,
 ) -> Result<String, InstallError> {
     file.rewind()?;
     match options.format {
-        Format::Zip => select_zip(file, matcher, dest, options.max_file_bytes),
+        Format::Zip => select_zip(file, matcher, dest, script, options.max_file_bytes, scan),
         Format::Tar => select_tar(
             file,
             matcher,
             dest,
+            script,
             options.max_file_bytes,
             options.max_metadata_bytes,
             scan,
@@ -650,65 +857,33 @@ fn select_member(
             flate2::read::GzDecoder::new(file),
             matcher,
             dest,
+            script,
             options.max_file_bytes,
             options.max_metadata_bytes,
             scan,
         ),
-        Format::TarXz => select_tar(
-            xz2::read::XzDecoder::new(file),
-            matcher,
-            dest,
-            options.max_file_bytes,
-            options.max_metadata_bytes,
-            scan,
-        ),
+        Format::TarXz => {
+            let stream = xz2::stream::Stream::new_stream_decoder(MAX_XZ_DECODER_MEM, 0)
+                .map_err(|e| InstallError::Io(io::Error::other(e)))?;
+            select_tar(
+                xz2::read::XzDecoder::new_stream(file, stream),
+                matcher,
+                dest,
+                script,
+                options.max_file_bytes,
+                options.max_metadata_bytes,
+                scan,
+            )
+        }
         Format::TarBz2 => select_tar(
             bzip2::read::BzDecoder::new(file),
             matcher,
             dest,
+            script,
             options.max_file_bytes,
             options.max_metadata_bytes,
             scan,
         ),
-    }
-}
-
-/// Extract one explicitly selected regular file into a private directory.
-///
-/// The returned directory is removed when dropped. Selection reuses the same
-/// member rules as the executable: exactly one regular file, a relative path
-/// without `..`, and a size bounded by `max_file_bytes`.
-fn prepare_script(
-    file: &mut File,
-    options: &InstallOptions,
-    script: &ArchiveScript,
-    scan: &ScanBudget,
-) -> Result<(tempfile::TempDir, tempfile::TempPath), InstallError> {
-    #[cfg(not(unix))]
-    {
-        let _ = (file, options, script, scan);
-        Err(InstallError::Invalid(
-            "archive scripts are not supported on this platform",
-        ))
-    }
-    #[cfg(unix)]
-    {
-        let matcher = Matcher::new(&script.selector)?;
-        let dir = tempfile::TempDir::new()?;
-        let mut staged = NamedTempFile::new_in(dir.path())?;
-        select_member(file, options, &matcher, &mut staged, scan)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            staged
-                .as_file()
-                .set_permissions(std::fs::Permissions::from_mode(0o700))?;
-            validate_shebang(staged.as_file_mut())?;
-        }
-        staged.as_file().flush()?;
-        // Closing the writable handle before execution avoids `ETXTBSY`, and the
-        // `TempPath` still removes the script when it is dropped.
-        Ok((dir, staged.into_temp_path()))
     }
 }
 
@@ -835,19 +1010,31 @@ fn select_zip(
     file: &mut File,
     matcher: &Matcher,
     dest: &mut NamedTempFile,
+    mut script: Option<(&Matcher, &mut NamedTempFile)>,
     max: u64,
+    scan: &ScanBudget,
 ) -> Result<String, InstallError> {
     let mut archive = zip::ZipArchive::new(file)?;
+    if archive.len() > MAX_ZIP_ENTRIES {
+        return Err(InstallError::Invalid(
+            "ZIP archive exceeds maximum entry count",
+        ));
+    }
     // zip indexes entries by name, so duplicate central-directory entries would
     // otherwise be hidden from the exactly-one-match check below.
     if archive.has_duplicate_names() {
         return Err(InstallError::Invalid("duplicate ZIP member names"));
     }
     let mut selected = None;
+    let mut script_selected = false;
     for index in 0..archive.len() {
         let mut entry = archive.by_index(index)?;
         let name = entry.name()?;
-        if entry.is_dir() || !matcher.matches(&name) {
+        scan.charge((name.len() as u64).saturating_add(46))?;
+        let is_dir = entry.is_dir();
+        let matched_main = !is_dir && matcher.matches(&name);
+        let matched_script = !is_dir && script.as_ref().is_some_and(|(m, _)| m.matches(&name));
+        if !matched_main && !matched_script {
             continue;
         }
         if entry
@@ -858,11 +1045,36 @@ fn select_zip(
                 "selected ZIP member is not a regular file",
             ));
         }
-        if selected.is_some() {
-            return Err(InstallError::MultipleMatches);
+        if matched_script {
+            if script_selected {
+                return Err(InstallError::MultipleMatches);
+            }
+            let _ = basename(&name)?;
+            script_selected = true;
         }
-        selected = Some(basename(&name)?);
-        copy_bounded(&mut entry, dest, max)?;
+        if matched_main {
+            if selected.is_some() {
+                return Err(InstallError::MultipleMatches);
+            }
+            selected = Some(basename(&name)?);
+        }
+        let mut limited = LimitedReader {
+            inner: &mut entry,
+            budget: scan,
+        };
+        if matched_main {
+            copy_bounded(&mut limited, dest, max)?;
+            if matched_script && let Some((_, script_dest)) = script.as_mut() {
+                dest.as_file_mut().rewind()?;
+                copy_bounded(&mut *dest.as_file_mut(), script_dest, max)?;
+                dest.as_file_mut().rewind()?;
+            }
+        } else if matched_script && let Some((_, script_dest)) = script.as_mut() {
+            copy_bounded(&mut limited, script_dest, max)?;
+        }
+    }
+    if script.is_some() && !script_selected {
+        return Err(InstallError::NoMatch);
     }
     selected.ok_or(InstallError::NoMatch)
 }
@@ -871,6 +1083,7 @@ fn select_tar(
     reader: impl Read,
     matcher: &Matcher,
     dest: &mut NamedTempFile,
+    mut script: Option<(&Matcher, &mut NamedTempFile)>,
     max: u64,
     metadata_limit: u64,
     scan: &ScanBudget,
@@ -880,6 +1093,7 @@ fn select_tar(
         budget: scan,
     });
     let mut selected = None;
+    let mut script_selected = false;
     // GNU long names describe the next member. Parse them ourselves instead of
     // letting `tar` buffer them: `Entries` reads those metadata bodies into a
     // `Vec` with no memory bound.
@@ -923,7 +1137,9 @@ fn select_tar(
                 .ok_or(InstallError::Invalid("archive path is not UTF-8"))?
                 .to_owned(),
         };
-        if !matcher.matches(&path) {
+        let matched_main = matcher.matches(&path);
+        let matched_script = script.as_ref().is_some_and(|(m, _)| m.matches(&path));
+        if !matched_main && !matched_script {
             continue;
         }
         if !entry_type.is_file() {
@@ -931,16 +1147,35 @@ fn select_tar(
                 "selected tar member is not a regular file",
             ));
         }
-        if selected.is_some() {
-            return Err(InstallError::MultipleMatches);
+        if matched_script {
+            if script_selected {
+                return Err(InstallError::MultipleMatches);
+            }
+            let _ = basename(&path)?;
+            script_selected = true;
         }
-        selected = Some(basename(&path)?);
-        copy_bounded(&mut entry, dest, max)?;
+        if matched_main {
+            if selected.is_some() {
+                return Err(InstallError::MultipleMatches);
+            }
+            selected = Some(basename(&path)?);
+            copy_bounded(&mut entry, dest, max)?;
+            if matched_script && let Some((_, script_dest)) = script.as_mut() {
+                dest.as_file_mut().rewind()?;
+                copy_bounded(&mut *dest.as_file_mut(), script_dest, max)?;
+                dest.as_file_mut().rewind()?;
+            }
+        } else if matched_script && let Some((_, script_dest)) = script.as_mut() {
+            copy_bounded(&mut entry, script_dest, max)?;
+        }
     }
     if pending_name.is_some() {
         return Err(InstallError::Invalid(
             "archive metadata does not describe a member",
         ));
+    }
+    if script.is_some() && !script_selected {
+        return Err(InstallError::NoMatch);
     }
     selected.ok_or(InstallError::NoMatch)
 }
@@ -979,5 +1214,71 @@ fn longname_to_string(mut bytes: Vec<u8>) -> Result<String, InstallError> {
     if bytes.last() == Some(&0) {
         bytes.pop();
     }
+    if bytes.contains(&0) {
+        return Err(InstallError::Invalid("archive path contains NUL byte"));
+    }
     String::from_utf8(bytes).map_err(|_| InstallError::Invalid("archive path is not UTF-8"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{constant_time_eq_32, normalize_selector, validate_https_url, validate_name};
+
+    #[test]
+    fn validate_https_url_blocks_ssrf_and_credentials() {
+        for blocked in [
+            "http://example.com/a",
+            "https://user@example.com/a",
+            "https://:pass@example.com/a",
+            "https://127.0.0.1/a",
+            "https://169.254.169.254/latest",
+            "https://10.0.0.1/a",
+            "https://[::1]/a",
+            "https://localhost/a",
+            "https://sub.localhost/a",
+        ] {
+            let url = reqwest::Url::parse(blocked).unwrap();
+            assert!(!validate_https_url(&url, false), "{blocked}");
+        }
+        let ok = reqwest::Url::parse("https://objects.githubusercontent.com/file").unwrap();
+        assert!(validate_https_url(&ok, false));
+        let loopback = reqwest::Url::parse("https://127.0.0.1/file").unwrap();
+        assert!(validate_https_url(&loopback, true));
+    }
+
+    #[test]
+    fn validate_name_rejects_reserved_and_trailing_dots_or_spaces() {
+        for bad in [
+            "CON", "nul.txt", "LPT1.exe", "foo.", "foo ", "a\tb", "a\x7fb",
+        ] {
+            assert!(validate_name(bad).is_err(), "{bad}");
+        }
+        assert!(validate_name("tool-1.0.exe").is_ok());
+    }
+
+    #[test]
+    fn normalize_selector_does_not_turn_star_exe_into_wildcard() {
+        use super::Selector;
+        assert!(matches!(
+            normalize_selector(&Selector::Glob("*.exe".to_owned())),
+            Selector::Glob(ref pattern) if pattern == "*.exe"
+        ));
+        assert!(matches!(
+            normalize_selector(&Selector::Glob("dir/*.exe".to_owned())),
+            Selector::Glob(ref pattern) if pattern == "dir/*.exe"
+        ));
+        #[cfg(not(windows))]
+        assert!(matches!(
+            normalize_selector(&Selector::Glob("tool.exe".to_owned())),
+            Selector::Glob(ref pattern) if pattern == "tool"
+        ));
+    }
+
+    #[test]
+    fn constant_time_eq_works() {
+        assert!(constant_time_eq_32(&[7; 32], &[7; 32]));
+        let mut other = [7; 32];
+        other[31] = 8;
+        assert!(!constant_time_eq_32(&[7; 32], &other));
+    }
 }

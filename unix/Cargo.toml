@@ -8,6 +8,7 @@ license = "MIT"
 authors = ["x0craft"]
 repository = "https://github.com/neotales/rs-ospm"
 readme = "README.md"
+keywords = ["macos", "freebsd", "homebrew", "macports", "ports"]
 categories = ["os"]
 
 [features]

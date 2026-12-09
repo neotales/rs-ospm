@@ -58,7 +58,7 @@ impl std::error::Error for Error {}
 
 /// A native libalpm client with a configurable root and database path.
 pub struct Pacman {
-    library: Library,
+    library: &'static Library,
     root: CString,
     dbpath: CString,
 }
@@ -81,8 +81,7 @@ impl Pacman {
     pub unsafe fn load(library: impl AsRef<Path>, root: &str, dbpath: &str) -> Result<Self, Error> {
         let root = CString::new(root).map_err(|_| Error::InvalidPath)?;
         let dbpath = CString::new(dbpath).map_err(|_| Error::InvalidPath)?;
-        // SAFETY: the caller accepts responsibility for the loaded library.
-        let library = unsafe { Library::new(library.as_ref()) }.map_err(Error::Load)?;
+        let library = crate::pin_library(library.as_ref()).map_err(Error::Load)?;
         // SAFETY: the caller guarantees that this library provides libalpm.
         let version = unsafe {
             let version = library
@@ -104,28 +103,16 @@ impl Pacman {
             dbpath,
         })
     }
-}
 
-struct Handle {
-    ptr: *mut c_void,
-    release: Release,
-}
-impl Drop for Handle {
-    fn drop(&mut self) {
-        // SAFETY: ptr is a live handle returned by alpm_initialize.
-        unsafe {
-            (self.release)(self.ptr);
-        }
-    }
-}
-
-impl List for Pacman {
-    type Error = Error;
-
-    fn list(&self, query: &str, options: &QueryOptions) -> Result<Vec<Package>, Error> {
-        if let Some(key) = options.extra.keys().next() {
-            return Err(Error::UnsupportedOption(key.clone()));
-        }
+    fn stream_packages<F>(&self, mut visit: F) -> Result<(), Error>
+    where
+        F: FnMut(
+            &str,
+            &str,
+            Option<&str>,
+            Option<&str>,
+        ) -> std::ops::ControlFlow<Result<(), Error>>,
+    {
         // SAFETY: loading requires the caller to supply a trusted libalpm 16.
         unsafe {
             let initialize = *self
@@ -171,42 +158,73 @@ impl List for Pacman {
                 return Err(Error::InvalidDatabase);
             }
             let mut node = get_cache(db);
-            let mut packages = Vec::new();
+            let text = |p: *const c_char| -> Result<&str, Error> {
+                if p.is_null() {
+                    return Err(Error::InvalidDatabase);
+                }
+                CStr::from_ptr(p)
+                    .to_str()
+                    .map_err(|_| Error::InvalidDatabase)
+            };
             while let Some(item) = node.as_ref() {
                 if item.data.is_null() {
                     return Err(Error::InvalidDatabase);
                 }
-                let text = |p: *const c_char| -> Result<String, Error> {
-                    if p.is_null() {
-                        return Err(Error::InvalidDatabase);
-                    }
-                    CStr::from_ptr(p)
-                        .to_str()
-                        .map(str::to_owned)
-                        .map_err(|_| Error::InvalidDatabase)
-                };
                 let name = text(get_name(item.data))?;
                 let version = text(get_version(item.data))?;
-                if name.contains(query) && options.version.as_ref().is_none_or(|v| v == &version) {
-                    let mut metadata = BTreeMap::new();
-                    for (key, value) in [
-                        ("architecture", get_arch(item.data)),
-                        ("description", get_desc(item.data)),
-                    ] {
-                        if !value.is_null() {
-                            metadata.insert(key.to_owned(), text(value)?);
-                        }
-                    }
-                    packages.push(Package {
-                        name,
-                        version,
-                        metadata,
-                    });
+                let arch_ptr = get_arch(item.data);
+                let desc_ptr = get_desc(item.data);
+                let arch = (!arch_ptr.is_null()).then(|| text(arch_ptr)).transpose()?;
+                let desc = (!desc_ptr.is_null()).then(|| text(desc_ptr)).transpose()?;
+                if let std::ops::ControlFlow::Break(res) = visit(name, version, arch, desc) {
+                    return res;
                 }
                 node = item.next;
             }
-            Ok(packages)
+            Ok(())
         }
+    }
+}
+
+struct Handle {
+    ptr: *mut c_void,
+    release: Release,
+}
+impl Drop for Handle {
+    fn drop(&mut self) {
+        // SAFETY: ptr is a live handle returned by alpm_initialize.
+        unsafe {
+            (self.release)(self.ptr);
+        }
+    }
+}
+
+impl List for Pacman {
+    type Error = Error;
+
+    fn list(&self, query: &str, options: &QueryOptions) -> Result<Vec<Package>, Error> {
+        if let Some(key) = options.extra.keys().next() {
+            return Err(Error::UnsupportedOption(key.clone()));
+        }
+        let mut packages = Vec::new();
+        self.stream_packages(|name, version, arch, desc| {
+            if name.contains(query) && options.version.as_deref().is_none_or(|v| v == version) {
+                let mut metadata = BTreeMap::new();
+                if let Some(a) = arch {
+                    metadata.insert("architecture".to_owned(), a.to_owned());
+                }
+                if let Some(d) = desc {
+                    metadata.insert("description".to_owned(), d.to_owned());
+                }
+                packages.push(Package {
+                    name: name.to_owned(),
+                    version: version.to_owned(),
+                    metadata,
+                });
+            }
+            std::ops::ControlFlow::Continue(())
+        })?;
+        Ok(packages)
     }
 }
 
@@ -248,22 +266,22 @@ pub unsafe extern "C" fn neotales_ospm_pacman_list(
         let Ok(pacman) = (unsafe { Pacman::load(library, root, dbpath) }) else {
             return -1;
         };
-        let Ok(packages) = pacman.list_all() else {
-            return -1;
-        };
         let callback = callback.expect("checked above");
-        for package in packages {
-            let (Ok(name), Ok(version)) =
-                (CString::new(package.name), CString::new(package.version))
-            else {
-                return -1;
+        let res = pacman.stream_packages(|name, version, _, _| {
+            let (Ok(name), Ok(version)) = (CString::new(name), CString::new(version)) else {
+                return std::ops::ControlFlow::Break(Err(Error::InvalidDatabase));
             };
             // SAFETY: Caller guarantees callback and context validity.
-            if unsafe { callback(context, name.as_ptr(), version.as_ptr()) } != 0 {
-                return -1;
+            let rc = unsafe { callback(context, name.as_ptr(), version.as_ptr()) };
+            if rc > 0 {
+                std::ops::ControlFlow::Break(Ok(()))
+            } else if rc < 0 {
+                std::ops::ControlFlow::Break(Err(Error::InvalidDatabase))
+            } else {
+                std::ops::ControlFlow::Continue(())
             }
-        }
-        0
+        });
+        if res.is_ok() { 0 } else { -1 }
     }))
     .unwrap_or(-1)
 }

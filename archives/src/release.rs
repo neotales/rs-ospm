@@ -117,12 +117,17 @@ impl Target {
     }
 }
 
+/// Maximum rendered asset name length in bytes.
+const MAX_RENDERED_ASSET_BYTES: usize = 16 * 1024;
+
 /// Explicit selection template and provider-specific value mappings.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct AssetOptions {
     /// Exact asset name template using `{os}`, `{arch}`, and `{version}`.
     /// If absent, conservative platform and architecture inference is used.
     pub template: Option<String>,
+    /// Pre-rendered literal asset name to match verbatim without placeholder expansion.
+    pub exact_name: Option<String>,
     /// Per-target templates keyed by `os/arch`, taking precedence over `template`.
     pub target_templates: BTreeMap<String, String>,
     /// Map canonical OS identifiers to names used in a template.
@@ -166,25 +171,32 @@ fn render(
         .arch_mapping
         .get(&target.arch)
         .unwrap_or(&target.arch);
-    let mut output = String::new();
+    let mut output = String::with_capacity(template.len().min(MAX_RENDERED_ASSET_BYTES));
     let mut rest = template;
     while let Some(index) = rest.find('{') {
         let prefix = &rest[..index];
         if prefix.contains('}') {
             return Err(SelectionError::InvalidTemplate);
         }
+        if output.len().saturating_add(prefix.len()) > MAX_RENDERED_ASSET_BYTES {
+            return Err(SelectionError::InvalidTemplate);
+        }
         output.push_str(prefix);
         let tail = &rest[index + 1..];
         let end = tail.find('}').ok_or(SelectionError::InvalidTemplate)?;
-        output.push_str(match &tail[..end] {
+        let replacement = match &tail[..end] {
             "os" => os,
             "arch" => arch,
             "version" => version,
             _ => return Err(SelectionError::InvalidTemplate),
-        });
+        };
+        if output.len().saturating_add(replacement.len()) > MAX_RENDERED_ASSET_BYTES {
+            return Err(SelectionError::InvalidTemplate);
+        }
+        output.push_str(replacement);
         rest = &tail[end + 1..];
     }
-    if rest.contains('}') {
+    if rest.contains('}') || output.len().saturating_add(rest.len()) > MAX_RENDERED_ASSET_BYTES {
         return Err(SelectionError::InvalidTemplate);
     }
     output.push_str(rest);
@@ -200,6 +212,82 @@ fn contains_token(name: &str, token: &str) -> bool {
     })
 }
 
+fn has_supported_archive_extension(name: &str) -> bool {
+    const SUFFIXES: &[&str] = &[
+        ".zip", ".tar", ".tar.gz", ".tgz", ".tar.xz", ".txz", ".tar.bz2", ".tbz2",
+    ];
+    SUFFIXES.iter().any(|ext| {
+        name.len() >= ext.len() && name[name.len() - ext.len()..].eq_ignore_ascii_case(ext)
+    })
+}
+
+#[cfg(any(feature = "github", feature = "gitlab"))]
+pub(crate) fn select_asset_index<'a, I>(
+    names: I,
+    target: &Target,
+    version: &str,
+    options: &AssetOptions,
+) -> Result<usize, SelectionError>
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    let exact = match &options.exact_name {
+        Some(exact) => Some(exact.clone()),
+        None => {
+            let target_key = format!("{}/{}", target.os, target.arch);
+            options
+                .target_templates
+                .get(&target_key)
+                .or(options.template.as_ref())
+                .map(String::as_str)
+                .map(|t| render(t, target, version, options))
+                .transpose()?
+        }
+    };
+    let mut matched_idx = None;
+    if let Some(exact) = exact {
+        for (idx, name) in names.into_iter().enumerate() {
+            if name == exact {
+                if matched_idx.is_some() {
+                    return Err(SelectionError::Ambiguous);
+                }
+                matched_idx = Some(idx);
+            }
+        }
+    } else {
+        let os: &[&str] = match target.os.as_str() {
+            "linux" => &["linux"],
+            "windows" => &["windows", "win"],
+            "macos" => &["darwin", "macos", "osx"],
+            _ => return Err(SelectionError::UnsupportedTarget),
+        };
+        let arch: &[&str] = match target.arch.as_str() {
+            "x86_64" => &["x86_64", "amd64", "x64"],
+            "aarch64" => &["aarch64", "arm64"],
+            "x86" => &["386", "i386", "i686", "x86"],
+            "arm" => &["arm", "armv7", "armv7l"],
+            _ => return Err(SelectionError::UnsupportedTarget),
+        };
+        for (idx, raw_name) in names.into_iter().enumerate() {
+            if !has_supported_archive_extension(raw_name) {
+                continue;
+            }
+            let name = raw_name.to_ascii_lowercase();
+            let is_match = os.iter().any(|token| contains_token(&name, token))
+                && arch.iter().any(|token| contains_token(&name, token))
+                && !(target.arch == "x86"
+                    && (contains_token(&name, "x86_64") || contains_token(&name, "x86-64")));
+            if is_match {
+                if matched_idx.is_some() {
+                    return Err(SelectionError::Ambiguous);
+                }
+                matched_idx = Some(idx);
+            }
+        }
+    }
+    matched_idx.ok_or(SelectionError::NoMatch)
+}
+
 /// Select one asset, rejecting ambiguous results rather than guessing.
 ///
 /// Templates match the whole asset name. Automatic matching accepts supported
@@ -210,14 +298,19 @@ pub fn select_asset<'a>(
     version: &str,
     options: &AssetOptions,
 ) -> Result<&'a Asset, SelectionError> {
-    let target_key = format!("{}/{}", target.os, target.arch);
-    let exact = options
-        .target_templates
-        .get(&target_key)
-        .or(options.template.as_ref())
-        .map(String::as_str)
-        .map(|t| render(t, target, version, options))
-        .transpose()?;
+    let exact = match &options.exact_name {
+        Some(exact) => Some(exact.clone()),
+        None => {
+            let target_key = format!("{}/{}", target.os, target.arch);
+            options
+                .target_templates
+                .get(&target_key)
+                .or(options.template.as_ref())
+                .map(String::as_str)
+                .map(|t| render(t, target, version, options))
+                .transpose()?
+        }
+    };
     let mut matches = Vec::new();
     if let Some(exact) = exact {
         matches.extend(assets.iter().filter(|a| a.name == exact));
@@ -236,15 +329,14 @@ pub fn select_asset<'a>(
             _ => return Err(SelectionError::UnsupportedTarget),
         };
         matches.extend(assets.iter().filter(|asset| {
+            if !has_supported_archive_extension(&asset.name) {
+                return false;
+            }
             let name = asset.name.to_ascii_lowercase();
-            [
-                ".zip", ".tar", ".tar.gz", ".tgz", ".tar.xz", ".txz", ".tar.bz2", ".tbz2",
-            ]
-            .iter()
-            .any(|ext| name.ends_with(ext))
-                && os.iter().any(|token| contains_token(&name, token))
+            os.iter().any(|token| contains_token(&name, token))
                 && arch.iter().any(|token| contains_token(&name, token))
-                && !(target.arch == "x86" && contains_token(&name, "x86_64"))
+                && !(target.arch == "x86"
+                    && (contains_token(&name, "x86_64") || contains_token(&name, "x86-64")))
         }));
     }
     match matches.as_slice() {

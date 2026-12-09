@@ -1,23 +1,25 @@
 # neotales-ospm-core
 
-Defines portable capabilities for operating system package managers.
+Portable capability traits and validated package names for operating system package managers.
+
+By [x0craft](https://github.com/x0craft).
 
 [![Neotales](https://github.com/neotales/brand/raw/main/assets/logo.png)](https://github.com/neotales/rs-ospm)
 
 <!-- badges: crates.io, docs.rs, CI. Add after the first release. -->
 
-## Install
+## Install 📦
 
 ```sh
 cargo add neotales-ospm-core
 ```
 
-The first release has not been published yet.
+The first release (`0.0.0-alpha.0`) has not been published yet.
 
-## What you can do
+## What you can do 🚀
 
 **Write against a capability.** 🧰 Backends supply their own error type and
-only implement supported traits.
+only implement the capabilities they support.
 
 ```rust
 use neotales_ospm_core::{Install, PackageName};
@@ -28,15 +30,14 @@ fn install_curl<M: Install>(manager: &M) -> Result<(), M::Error> {
 }
 ```
 
-Package names are manager-specific; the portable type accepts a conservative subset.
-`List` returns installed packages; `Search` returns available packages. Both
-take a query string and `QueryOptions`, including an optional exact version and
-provider-specific values. Results contain a name, version, and backend-specific
-metadata. `list_all()` lists all installed packages with default options.
-`Update` upgrades a
-package, while the optional `UpdateSources` capability refreshes sources.
-`Sources`, `Pin`, and `InstallFile` are separate optional capabilities.
+**Separate read, mutation, and source operations.** 🔍 `List` and `Search`
+accept a query string and `QueryOptions`, returning `Package` records with
+`name`, `version`, and backend `metadata`. `Install`, `Remove`, `Update`,
+`UpdateSources`, `Sources`, `Pin`, and `InstallFile` model distinct operations so
+each backend only exposes what the underlying manager supports.
 
-## Licence
+## Licence 📄
 
-[MIT](LICENSE.md)
+Licensed under [MIT](LICENSE.md).
+
+Copyright (c) 2026 [Neotales](https://github.com/neotales) and [x0craft](https://github.com/x0craft).
