@@ -5,8 +5,10 @@ use neotales_ospm_linux::rpm::{Error, Rpm};
 
 #[test]
 fn rpm_client_rejects_nul_path_and_missing_shim() {
+    let abs_missing = std::env::temp_dir().join("nonexistent-rpm-shim-vaelget.so");
+
     // SAFETY: Testing error handling without loading any real library.
-    let nul_res = unsafe { Rpm::load("/tmp/nonexistent-shim.so", "bad\0path") };
+    let nul_res = unsafe { Rpm::load(&abs_missing, "bad\0path") };
     assert!(matches!(nul_res, Err(Error::InvalidInput)));
 
     // SAFETY: Testing error handling without loading any real library.
@@ -14,11 +16,6 @@ fn rpm_client_rejects_nul_path_and_missing_shim() {
     assert!(matches!(rel_res, Err(Error::InvalidInput)));
 
     // SAFETY: Nonexistent path cannot execute code.
-    let load_res = unsafe {
-        Rpm::load(
-            "/tmp/nonexistent-rpm-shim-vaelget.so",
-            "/usr/lib64/librpm.so.10",
-        )
-    };
+    let load_res = unsafe { Rpm::load(&abs_missing, "/usr/lib64/librpm.so.10") };
     assert!(matches!(load_res, Err(Error::Load(_))));
 }

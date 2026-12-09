@@ -5,14 +5,10 @@ use neotales_ospm_linux::flatpak::{Error, Flatpak, FlatpakScope};
 
 #[test]
 fn flatpak_client_rejects_nul_path_and_missing_shim() {
+    let abs_missing = std::env::temp_dir().join("nonexistent-flatpak-shim-vaelget.so");
+
     // SAFETY: Testing input validation without loading any library.
-    let nul_res = unsafe {
-        Flatpak::load(
-            "/tmp/nonexistent-flatpak-shim.so",
-            "bad\0path",
-            FlatpakScope::System,
-        )
-    };
+    let nul_res = unsafe { Flatpak::load(&abs_missing, "bad\0path", FlatpakScope::System) };
     assert!(matches!(nul_res, Err(Error::InvalidInput)));
 
     // SAFETY: Nonexistent path cannot execute code.
@@ -28,7 +24,7 @@ fn flatpak_client_rejects_nul_path_and_missing_shim() {
     // SAFETY: Nonexistent path cannot execute code.
     let load_res = unsafe {
         Flatpak::load(
-            "/tmp/nonexistent-flatpak-shim-vaelget.so",
+            &abs_missing,
             "/usr/lib64/libflatpak.so.0",
             FlatpakScope::User,
         )
