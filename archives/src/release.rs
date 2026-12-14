@@ -12,6 +12,7 @@ pub struct Asset {
 }
 
 /// Linux C-library ABI classification used to distinguish glibc and musl hosts.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LinuxLibc {
     /// GNU C Library (`glibc`).
@@ -54,6 +55,10 @@ pub fn detect_linux_libc_from_paths(paths: &[&str]) -> LinuxLibc {
 }
 
 /// Platform values used for selection and templates.
+///
+/// Construct values with [`Target::new`] so additional target fields can be
+/// added without breaking callers.
+#[non_exhaustive]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Target {
     /// Operating-system identifier, such as `linux`, `macos`, or `windows`.
@@ -62,12 +67,17 @@ pub struct Target {
     pub arch: String,
 }
 impl Target {
+    /// Creates a target from operating-system and architecture identifiers.
+    pub fn new(os: impl Into<String>, arch: impl Into<String>) -> Self {
+        Self {
+            os: os.into(),
+            arch: arch.into(),
+        }
+    }
+
     /// The platform for which this program was compiled.
     pub fn current() -> Self {
-        Self {
-            os: std::env::consts::OS.into(),
-            arch: std::env::consts::ARCH.into(),
-        }
+        Self::new(std::env::consts::OS, std::env::consts::ARCH)
     }
 
     /// Probes the runtime Linux libc ABI (`musl` vs `glibc`), returning [`LinuxLibc::Unknown`] off Linux.
@@ -121,6 +131,10 @@ impl Target {
 const MAX_RENDERED_ASSET_BYTES: usize = 16 * 1024;
 
 /// Explicit selection template and provider-specific value mappings.
+///
+/// Construct values with [`AssetOptions::new`] or [`AssetOptions::default`]
+/// and the `with_*` builder methods.
+#[non_exhaustive]
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct AssetOptions {
     /// Exact asset name template using `{os}`, `{arch}`, and `{version}`.
@@ -136,7 +150,58 @@ pub struct AssetOptions {
     pub arch_mapping: BTreeMap<String, String>,
 }
 
+impl AssetOptions {
+    /// Creates empty asset options that use automatic platform inference.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sets the exact asset name template using `{os}`, `{arch}`, and `{version}`.
+    pub fn with_template(mut self, template: impl Into<String>) -> Self {
+        self.template = Some(template.into());
+        self
+    }
+
+    /// Sets a pre-rendered literal asset name matched verbatim.
+    pub fn with_exact_name(mut self, exact_name: impl Into<String>) -> Self {
+        self.exact_name = Some(exact_name.into());
+        self
+    }
+
+    /// Inserts a per-target template keyed by `os/arch`.
+    pub fn with_target_template(
+        mut self,
+        target_key: impl Into<String>,
+        template: impl Into<String>,
+    ) -> Self {
+        self.target_templates
+            .insert(target_key.into(), template.into());
+        self
+    }
+
+    /// Inserts a canonical-OS to template-OS mapping.
+    pub fn with_os_mapping(
+        mut self,
+        canonical: impl Into<String>,
+        rendered: impl Into<String>,
+    ) -> Self {
+        self.os_mapping.insert(canonical.into(), rendered.into());
+        self
+    }
+
+    /// Inserts a canonical-architecture to template-architecture mapping.
+    pub fn with_arch_mapping(
+        mut self,
+        canonical: impl Into<String>,
+        rendered: impl Into<String>,
+    ) -> Self {
+        self.arch_mapping.insert(canonical.into(), rendered.into());
+        self
+    }
+}
+
 /// Failure to resolve exactly one asset.
+#[non_exhaustive]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SelectionError {
     /// The template contains an unknown or malformed placeholder.
@@ -159,6 +224,9 @@ impl fmt::Display for SelectionError {
     }
 }
 impl std::error::Error for SelectionError {}
+
+/// Alias for the release asset selection error type.
+pub type ReleaseError = SelectionError;
 
 fn render(
     template: &str,
@@ -216,13 +284,15 @@ fn has_supported_archive_extension(name: &str) -> bool {
     const SUFFIXES: &[&str] = &[
         ".zip", ".tar", ".tar.gz", ".tgz", ".tar.xz", ".txz", ".tar.bz2", ".tbz2",
     ];
+    let bytes = name.as_bytes();
     SUFFIXES.iter().any(|ext| {
-        name.len() >= ext.len() && name[name.len() - ext.len()..].eq_ignore_ascii_case(ext)
+        let suffix = ext.as_bytes();
+        bytes.len() >= suffix.len()
+            && bytes[bytes.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
     })
 }
 
-#[cfg(any(feature = "github", feature = "gitlab"))]
-pub(crate) fn select_asset_index<'a, I>(
+fn select_index<'a, I>(
     names: I,
     target: &Target,
     version: &str,
@@ -288,6 +358,19 @@ where
     matched_idx.ok_or(SelectionError::NoMatch)
 }
 
+#[cfg(any(feature = "github", feature = "gitlab"))]
+pub(crate) fn select_asset_index<'a, I>(
+    names: I,
+    target: &Target,
+    version: &str,
+    options: &AssetOptions,
+) -> Result<usize, SelectionError>
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    select_index(names, target, version, options)
+}
+
 /// Select one asset, rejecting ambiguous results rather than guessing.
 ///
 /// Templates match the whole asset name. Automatic matching accepts supported
@@ -298,52 +381,13 @@ pub fn select_asset<'a>(
     version: &str,
     options: &AssetOptions,
 ) -> Result<&'a Asset, SelectionError> {
-    let exact = match &options.exact_name {
-        Some(exact) => Some(exact.clone()),
-        None => {
-            let target_key = format!("{}/{}", target.os, target.arch);
-            options
-                .target_templates
-                .get(&target_key)
-                .or(options.template.as_ref())
-                .map(String::as_str)
-                .map(|t| render(t, target, version, options))
-                .transpose()?
-        }
-    };
-    let mut matches = Vec::new();
-    if let Some(exact) = exact {
-        matches.extend(assets.iter().filter(|a| a.name == exact));
-    } else {
-        let os: &[&str] = match target.os.as_str() {
-            "linux" => &["linux"],
-            "windows" => &["windows", "win"],
-            "macos" => &["darwin", "macos", "osx"],
-            _ => return Err(SelectionError::UnsupportedTarget),
-        };
-        let arch: &[&str] = match target.arch.as_str() {
-            "x86_64" => &["x86_64", "amd64", "x64"],
-            "aarch64" => &["aarch64", "arm64"],
-            "x86" => &["386", "i386", "i686", "x86"],
-            "arm" => &["arm", "armv7", "armv7l"],
-            _ => return Err(SelectionError::UnsupportedTarget),
-        };
-        matches.extend(assets.iter().filter(|asset| {
-            if !has_supported_archive_extension(&asset.name) {
-                return false;
-            }
-            let name = asset.name.to_ascii_lowercase();
-            os.iter().any(|token| contains_token(&name, token))
-                && arch.iter().any(|token| contains_token(&name, token))
-                && !(target.arch == "x86"
-                    && (contains_token(&name, "x86_64") || contains_token(&name, "x86-64")))
-        }));
-    }
-    match matches.as_slice() {
-        [] => Err(SelectionError::NoMatch),
-        [asset] => Ok(asset),
-        _ => Err(SelectionError::Ambiguous),
-    }
+    let index = select_index(
+        assets.iter().map(|a| a.name.as_str()),
+        target,
+        version,
+        options,
+    )?;
+    Ok(&assets[index])
 }
 
 #[cfg(test)]
@@ -364,16 +408,61 @@ mod libc_tests {
     }
 
     #[test]
+    fn unicode_asset_names_never_panic_and_match_by_suffix() {
+        for name in ["ééa", "tool-日本語", "app-é", "🦀"] {
+            assert!(!has_supported_archive_extension(name), "{name:?}");
+        }
+        assert!(has_supported_archive_extension(
+            "tool-日本語-linux-x86_64.tar.gz"
+        ));
+        assert!(has_supported_archive_extension("app-é-v1.ZIP"));
+    }
+
+    #[test]
+    fn selection_engine_matches_exact_and_inferred_unicode_names() {
+        let assets = [
+            Asset {
+                name: "tool-日本語-linux-x86_64.tar.gz".into(),
+                url: "https://example.org/a.tar.gz".into(),
+            },
+            Asset {
+                name: "app-é-v1.zip".into(),
+                url: "https://example.org/b.zip".into(),
+            },
+        ];
+        let linux = Target::new("linux", "x86_64");
+        assert_eq!(
+            select_asset(&assets, &linux, "v1", &AssetOptions::new())
+                .unwrap()
+                .name,
+            "tool-日本語-linux-x86_64.tar.gz"
+        );
+        let macos = Target::new("macos", "aarch64");
+        let exact = AssetOptions::new().with_exact_name("app-é-v1.zip");
+        assert_eq!(
+            select_asset(&assets, &macos, "v1", &exact).unwrap().name,
+            "app-é-v1.zip"
+        );
+        assert_eq!(
+            select_index(
+                assets.iter().map(|a| a.name.as_str()),
+                &linux,
+                "v1",
+                &AssetOptions::new()
+            ),
+            Ok(0)
+        );
+        assert_eq!(
+            select_index(assets.iter().map(|a| a.name.as_str()), &macos, "v1", &exact),
+            Ok(1)
+        );
+    }
+
+    #[test]
     fn target_triple_hint_formats_standard_platforms() {
-        let mac = Target {
-            os: "macos".into(),
-            arch: "aarch64".into(),
-        };
+        let mac = Target::new("macos", "aarch64");
         assert_eq!(mac.target_triple_hint(), "aarch64-apple-darwin");
-        let win = Target {
-            os: "windows".into(),
-            arch: "x86_64".into(),
-        };
+        let win = Target::new("windows", "x86_64");
         assert_eq!(win.target_triple_hint(), "x86_64-pc-windows-msvc");
     }
 }

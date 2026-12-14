@@ -1,32 +1,39 @@
-# Native WinGet backend plan
+# Native WinGet backend
 
-This is a design and verification plan, not a working implementation. The
-backend must use the WinGet COM/WinRT API, not launch or parse a command-line
-client. It should expose only capabilities whose behavior has been verified.
+`neotales-ospm-windows` ships a lightweight COM/WinRT **activation client** behind
+the `winget-native` feature (`windows/src/winget.rs`). It currently connects to
+`Microsoft.Management.Deployment.PackageManager` and exposes activation-level
+inspection only; catalog queries and package mutations are not implemented yet.
+The separate `winget-cli` backend drives the `winget` command when a CLI path is
+acceptable.
 
-## Design
+## Existing implementation
 
-1. Create a Windows-only `winget/` crate with a narrow adapter to
-   `Microsoft.Management.Deployment`, separate from the similarly named Windows
-   deployment API. Generate Rust bindings from a pinned, versioned WinGet
-   `.winmd` using `windows-bindgen`; document the metadata source, version,
-   license, generation command, and generated-code provenance. Establish
-   compatibility between that contract and the minimum supported App Installer
-   version before choosing the pin.
-2. Initialize COM on the calling thread and implement object activation and
-   lifetime management based on Microsoft's current implementation. The original
-   COM specification describes out-of-process activation via `CoCreateInstance`;
-   the current factory also distinguishes elevated and in-process activation.
-   Do not assume ordinary WinRT activation or copy production/debug identifiers
-   interchangeably. Return actionable errors for missing registration, unsupported
-   contract versions, policy restrictions, and activation failure.
-3. For installed packages, connect to the predefined local installed catalog;
+- Loads `ole32.dll` and `combase.dll` with `LOAD_LIBRARY_SEARCH_SYSTEM32` via
+  `libloading` (`0.9`, Windows-only), avoiding the full `windows` metadata crate.
+- Initialises COM as multi-threaded (`CoInitializeEx`), tolerates
+  `RPC_E_CHANGED_MODE` without uninitialising another owner's apartment, and
+  releases/uninitialises on drop.
+- Activates the production or preview `PackageManager` CLSID (or an explicit
+  CLSID) out-of-process with `CLSCTX_LOCAL_SERVER` and `IInspectable`.
+- Reads `IInspectable::GetRuntimeClassName` and `GetIids` through a minimal
+  vtable, freeing WinRT and COM strings/memory with `WindowsDeleteString` and
+  `CoTaskMemFree`.
+- Classifies `REGDB_E_CLASSNOTREG` (App Installer not registered), `E_ACCESSDENIED`
+  (package identity/DCOM restriction), and other HRESULTs through
+  `WingetComError`; non-Windows hosts return `WingetComError::UnsupportedPlatform`.
+
+## Planned catalog and mutation work
+
+The following remains a design and verification plan, not shipped functionality:
+
+1. For installed packages, connect to the predefined local installed catalog;
    for search, connect to explicitly selected configured catalogs. Map package
    IDs and installed or default-install versions to the core types, retaining
    source identity in metadata. Check connection and search statuses as well as
    HRESULTs; treat truncated results as incomplete, not as a complete list.
    Define empty-query, version-filter, and unsupported-option behavior explicitly.
-4. Resolve exact IDs and source ambiguity before any mutation. Add install,
+2. Resolve exact IDs and source ambiguity before any mutation. Add install,
    update, or removal only after validating their current IDL contracts, completion
    statuses, cancellation, privilege and interaction behavior. Do not silently
    choose among ambiguous matches or elevate privileges.
@@ -47,9 +54,9 @@ client. It should expose only capabilities whose behavior has been verified.
 
 ## Verification gates
 
-- Generate bindings reproducibly from the pinned input and review the ABI and
-  dependencies. Run formatting, linting, and tests on supported targets; a Linux
-  build or Windows cross-compilation is not a Windows runtime test.
+- Run formatting, linting, and tests on supported targets; a Linux build or
+  Windows cross-compilation is not a Windows runtime test. Offline tests cover
+  GUID layout, provider id, and HRESULT classification.
 - On Windows with a known App Installer version, exercise real COM activation,
   catalog connection, an exact-ID search, installed-package enumeration and
   version mapping. Test missing registration, failed catalog connection, no
@@ -61,9 +68,9 @@ client. It should expose only capabilities whose behavior has been verified.
   disposable Windows environment, using a controlled package and checking
   postconditions and cleanup. Avoid relying on public catalog availability for
   deterministic tests.
-- The existing Windows CI runs workspace members; integrating this crate and
-  enabling native tests requires a separate workspace/CI change. Do not treat
-  an unexecuted CI plan as verification.
+- The existing Windows CI runs workspace members; enabling additional native
+  tests requires them to stay opt-in and clearly reported. Do not treat an
+  unexecuted CI plan as verification.
 
 ## Primary sources
 
@@ -73,6 +80,6 @@ client. It should expose only capabilities whose behavior has been verified.
 - [Current WinGet deployment IDL](https://github.com/microsoft/winget-cli/blob/master/src/Microsoft.Management.Deployment/PackageManager.idl)
   and [Microsoft's activation factory](https://github.com/microsoft/winget-cli/blob/master/src/PowerShell/Microsoft.WinGet.Client.Engine/Helpers/ManagementDeploymentFactory.cs).
 - [Microsoft `windows-bindgen` guidance](https://github.com/microsoft/windows-rs/blob/master/docs/crates/windows-bindgen.md)
-  — generation from Windows metadata and committed bindings.
+  — generation from Windows metadata and committed bindings for future typed projections.
 - [Microsoft WinGet installation documentation](https://learn.microsoft.com/en-us/windows/package-manager/winget/)
   — App Installer distribution and supported environments.

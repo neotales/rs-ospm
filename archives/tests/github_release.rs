@@ -6,10 +6,7 @@ use neotales_ospm_archives::github::{Error, Github, Release};
 use neotales_ospm_archives::release::{AssetOptions, SelectionError, Target};
 
 fn linux_target() -> Target {
-    Target {
-        os: "linux".into(),
-        arch: "x86_64".into(),
-    }
+    Target::new("linux", "x86_64")
 }
 
 fn release(tag: &str, assets: &[(&str, &str)]) -> Release {
@@ -73,10 +70,7 @@ fn live_verified_archive_install_when_configured() {
         dir.path(),
         digest,
     );
-    let selected = AssetOptions {
-        template: Some(asset.name.clone()),
-        ..Default::default()
-    };
+    let selected = AssetOptions::new().with_template(asset.name.clone());
     let path = release
         .install(&linux_target(), &selected, &options)
         .unwrap();
@@ -131,10 +125,7 @@ fn template_uses_the_release_tag_as_the_version() {
             "https://example.org/tool.tar.gz",
         )],
     );
-    let options = AssetOptions {
-        template: Some("tool-{version}-{os}-{arch}.tar.gz".into()),
-        ..AssetOptions::default()
-    };
+    let options = AssetOptions::new().with_template("tool-{version}-{os}-{arch}.tar.gz");
     let asset = release.select(&linux_target(), &options).unwrap();
     assert_eq!(asset.name, "tool-v2.1.0-linux-x86_64.tar.gz");
 }
@@ -154,10 +145,7 @@ fn target_template_and_mappings_take_precedence() {
             ),
         ],
     );
-    let mut options = AssetOptions {
-        template: Some("tool-{os}-{arch}-{version}.tar.gz".into()),
-        ..AssetOptions::default()
-    };
+    let mut options = AssetOptions::new().with_template("tool-{os}-{arch}-{version}.tar.gz");
     options.target_templates.insert(
         "linux/x86_64".into(),
         "tool-{os}-{arch}-{version}.zip".into(),
@@ -200,10 +188,7 @@ fn an_explicit_template_selects_exactly_one_asset() {
             ("tool-linux-x86_64.tar.gz", "https://example.org/b.tar.gz"),
         ],
     );
-    let options = AssetOptions {
-        template: Some("tool-linux-amd64.tar.gz".into()),
-        ..AssetOptions::default()
-    };
+    let options = AssetOptions::new().with_template("tool-linux-amd64.tar.gz");
     assert_eq!(
         release.select(&linux_target(), &options).unwrap().name,
         "tool-linux-amd64.tar.gz"
@@ -221,10 +206,7 @@ fn unmatched_or_unsupported_targets_are_reported() {
         Err(Error::Selection(SelectionError::NoMatch))
     ));
 
-    let freebsd = Target {
-        os: "freebsd".into(),
-        arch: "x86_64".into(),
-    };
+    let freebsd = Target::new("freebsd", "x86_64");
     assert!(matches!(
         release.select(&freebsd, &AssetOptions::default()),
         Err(Error::Selection(SelectionError::UnsupportedTarget))
@@ -237,10 +219,7 @@ fn an_invalid_template_is_reported() {
         "v1.0.0",
         &[("tool-linux-amd64.tar.gz", "https://example.org/a.tar.gz")],
     );
-    let options = AssetOptions {
-        template: Some("tool-{os}-{arch}-{tool}.tar.gz".into()),
-        ..AssetOptions::default()
-    };
+    let options = AssetOptions::new().with_template("tool-{os}-{arch}-{tool}.tar.gz");
     assert!(matches!(
         release.select(&linux_target(), &options),
         Err(Error::Selection(SelectionError::InvalidTemplate))

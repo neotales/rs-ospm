@@ -1,10 +1,14 @@
 //! GitLab release discovery and verified asset installation.
 use std::fmt;
+use std::io;
 use std::io::Read;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
-use crate::archive::{InstallError, InstallOptions, install_https, validate_https_url};
+use crate::archive::{
+    InstallError, InstallOptions, PinnedResolver, install_https, validate_https_url,
+};
 use crate::release::{AssetOptions, SelectionError, Target, select_asset_index};
 use serde::Deserialize;
 
@@ -37,12 +41,19 @@ pub struct ReleaseLink {
 }
 
 /// Failure discovering, selecting, or installing a release.
+#[non_exhaustive]
 #[derive(Debug)]
 pub enum Error {
-    /// Invalid endpoint or project input.
+    /// Invalid endpoint or repository input supplied by the caller.
     Invalid(&'static str),
-    /// API request or JSON decoding failed.
+    /// GitLab API request transport failed.
     Http(reqwest::Error),
+    /// Reading the GitLab API response body failed.
+    Io(io::Error),
+    /// The API response exceeded the 8 MiB limit.
+    ResponseTooLarge,
+    /// The API response was not valid release JSON.
+    Json(serde_json::Error),
     /// The API answered with a non-success HTTP status.
     ///
     /// A redirect status appears here when the client refused to follow it,
@@ -51,7 +62,7 @@ pub enum Error {
     Status(reqwest::StatusCode),
     /// No unique asset could be selected.
     Selection(SelectionError),
-    /// Download or installation failed.
+    /// The download or installation failed.
     Install(InstallError),
 }
 impl fmt::Display for Error {
@@ -59,6 +70,9 @@ impl fmt::Display for Error {
         match self {
             Self::Invalid(e) => write!(f, "GitLab provider: {e}"),
             Self::Http(e) => write!(f, "GitLab API: {e}"),
+            Self::Io(e) => write!(f, "GitLab API response: {e}"),
+            Self::ResponseTooLarge => f.write_str("GitLab API response exceeded 8 MiB limit"),
+            Self::Json(e) => write!(f, "invalid GitLab release JSON: {e}"),
             Self::Status(s) => write!(f, "GitLab API returned HTTP {s}"),
             Self::Selection(e) => write!(f, "GitLab release asset: {e}"),
             Self::Install(e) => write!(f, "GitLab release installation: {e}"),
@@ -69,12 +83,17 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Http(e) => Some(e),
+            Self::Io(e) => Some(e),
+            Self::Json(e) => Some(e),
             Self::Selection(e) => Some(e),
             Self::Install(e) => Some(e),
-            Self::Invalid(_) | Self::Status(_) => None,
+            Self::Invalid(_) | Self::ResponseTooLarge | Self::Status(_) => None,
         }
     }
 }
+
+/// Alias for the GitLab provider error type.
+pub type GitLabError = Error;
 
 /// Reject values that the URL segment encoder would silently drop.
 ///
@@ -163,6 +182,7 @@ impl Gitlab {
             .user_agent("neotales-ospm-gitlab")
             .https_only(true)
             .timeout(Duration::from_secs(30))
+            .dns_resolver(Arc::new(PinnedResolver::new(false)))
             .redirect(reqwest::redirect::Policy::custom(|attempt| {
                 if should_follow_redirect(attempt.previous().len(), attempt.url().scheme())
                     && validate_https_url(attempt.url(), false)
@@ -192,17 +212,17 @@ impl Gitlab {
             .content_length()
             .is_some_and(|len| len > MAX_API_JSON_BYTES)
         {
-            return Err(Error::Invalid("GitLab API response exceeded 8 MiB limit"));
+            return Err(Error::ResponseTooLarge);
         }
         let mut buf = Vec::new();
         response
             .take(MAX_API_JSON_BYTES + 1)
             .read_to_end(&mut buf)
-            .map_err(|_| Error::Invalid("failed to read GitLab API response"))?;
+            .map_err(Error::Io)?;
         if buf.len() as u64 > MAX_API_JSON_BYTES {
-            return Err(Error::Invalid("GitLab API response exceeded 8 MiB limit"));
+            return Err(Error::ResponseTooLarge);
         }
-        serde_json::from_slice(&buf).map_err(|_| Error::Invalid("invalid GitLab release JSON"))
+        serde_json::from_slice(&buf).map_err(Error::Json)
     }
 
     /// Build the API URL for a project release.
@@ -378,4 +398,16 @@ mod tests {
         let error = Error::Selection(SelectionError::Ambiguous);
         assert!(std::error::Error::source(&error).is_some());
     }
+}
+
+#[test]
+fn response_decode_errors_are_distinct_from_caller_input() {
+    let json = serde_json::from_str::<Release>("not json").unwrap_err();
+    let error = Error::Json(json);
+    assert!(std::error::Error::source(&error).is_some());
+    let io = Error::Io(std::io::Error::other("read failed"));
+    assert!(std::error::Error::source(&io).is_some());
+    let too_large = Error::ResponseTooLarge;
+    assert!(std::error::Error::source(&too_large).is_none());
+    assert!(matches!(Error::Invalid("input"), Error::Invalid(_)));
 }

@@ -25,6 +25,8 @@ All backend crates default to disabled (`default = []`).
 re-exported backend remains MIT-licensed; LGPL-2.1-or-later native C ABI shims
 remain separate in `neotales-ospm-linux-shims`.
 
+The core traits are always available:
+
 ```rust
 use neotales_ospm::core::{Install, PackageName};
 
@@ -38,17 +40,66 @@ where
 }
 ```
 
+Feature-gated modules re-export their backend crates:
+
+```rust
+#[cfg(feature = "archives")]
+{
+    let target = neotales_ospm::archives::release::Target::new("linux", "x86_64");
+    assert_eq!(target.arch, "x86_64");
+}
+```
+
+```rust
+#[cfg(feature = "linux")]
+{
+    let _ = std::any::type_name::<neotales_ospm::linux::apt_cli::Apt>();
+}
+```
+
+```rust
+#[cfg(feature = "unix")]
+{
+    let _ = std::any::type_name::<neotales_ospm::unix::brew::Brew>();
+}
+```
+
+```rust
+#[cfg(feature = "windows")]
+{
+    let _ = std::any::type_name::<neotales_ospm::windows::winget_cli::Winget>();
+}
+```
+
+```rust
+#[cfg(feature = "lang-tools")]
+{
+    let _ = std::any::type_name::<neotales_ospm::lang_tools::cargo::Cargo>();
+}
+```
+
+## Facade granularity ⚙️
+
+The facade is intentionally **coarse-grained**. Each domain feature
+(`archives`, `lang-tools`, `linux`, `unix`, `windows`) re-exports its backend
+crate with that crate's `all` feature enabled — for example `features =
+["lang-tools"]` compiles every language-tool backend, not one selected tool.
+For fine-grained control over dependencies, features, and binary size, depend
+directly on the specific backend crate (`neotales-ospm-archives` with
+`features = ["archive"]`, `neotales-ospm-lang-tools` with
+`features = ["cargo", "uv"]`, and so on).
+
 ## Features ⚙️
 
 - `archives`: re-exports `neotales-ospm-archives` as `archives` (with `all` features)
-- `lang-tools`: re-exports `neotales-ospm-lang-tools` as `lang_tools` (with `all` features, including `bun`, `cargo`, `pipx`, `uv`, etc.)
-- `linux`: re-exports `neotales-ospm-linux` as `linux` (with `all` features, including `apk-cli`, `apt-cli`, `dnf-cli`, `zypper-cli`, etc.)
-- `unix`: re-exports `neotales-ospm-unix` as `unix` (with `all` features, including `brew`, `macports-cli`, `freebsd-ports`, `pkgin`)
+- `lang-tools`: re-exports `neotales-ospm-lang-tools` as `lang_tools` (with `all` features)
+- `linux`: re-exports `neotales-ospm-linux` as `linux` (with `all` features)
+- `unix`: re-exports `neotales-ospm-unix` as `unix` (with `all` features)
 - `windows`: re-exports `neotales-ospm-windows` as `windows` (with `all` features)
-- `all`: enables all five domain modules
+- `all`: enables all five coarse domain modules
 
 ## Licence 📄
 
-Licensed under [MIT](LICENSE.md).
+Licensed under [MIT](https://github.com/neotales/rs-ospm/blob/dev/ospm/LICENSE.md).
 
 Copyright (c) 2026 [Neotales](https://github.com/neotales) and [x0craft](https://github.com/x0craft).

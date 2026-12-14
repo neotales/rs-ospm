@@ -8,11 +8,11 @@ modules and dependency trees they enable.
 
 | Tier | Feature Modules | Extra Crates Pulled | Binary Size Impact |
 | --- | --- | --- | --- |
-| **Tier 0 (`core` only)** | CLI backends in `linux` (`*-cli`), `windows` (`*-cli`), `unix` (`macports-cli`, `freebsd-ports`), `lang-tools` (`cabal`, `cargo`, `dotnet`, `gem`, `go`, `jbang`, `luarocks`, `mint`, `mix`, `uv`), `archives::release` | None (`std::process`) | Negligible (~few KB per module; LTO strips unreferenced functions) |
-| **Tier 0.5 (`+ serde_json`)** | `unix::brew`, `lang-tools` (`bun`, `composer`, `pnpm`, `rv`) | `serde` / `serde_json` | Tiny (~50–100 KB shared across workspace) |
-| **Tier 1 (`+ libloading` FFI)** | `windows::winget-native` (`cfg(windows)` `ole32`/`combase`), `linux::*-native` (`apt`, `pacman`, `rpm`, `flatpak`) | `libloading` (`0.8`) only — no `windows-rs` metadata crate | Minimal (~15 KB vs several MB for full WinRT bindings) |
-| **Tier 2 (`+ zip` / `sha2`)** | `windows::installers-local` (MSI `/a` admin extract, MSIX/AppX OPC ZIP extract, Squirrel `.nupkg`, NSIS, Inno, WiX Burn) | Pure-Rust `zip`, `sha2`, `tempfile` (zero HTTP/TLS) | Small–Moderate (~150 KB) |
-| **Tier 3 (`+ HTTPS / rustls / C tar`)** | `windows::installers-https`, `linux::aur`, `archives::{archive,github,gitlab,aqua}` | `reqwest` (`rustls-tls`), `rustls`, `tar`, `flate2`, `xz2`, `bzip2`, `serde-saphyr` | Largest stack (~2–4 MB stripped, shared once across workspace) |
+| **Tier 0 (`core` + `neotales-exec`)** | CLI backends in `linux` (`*-cli`), `windows` (`*-cli`), `unix` (`macports-cli`, `freebsd-ports`, `pkgin`), `lang-tools` (`cabal`, `cargo`, `deno`, `dotnet`, `gem`, `go`, `jbang`, `luarocks`, `mint`, `mix`, `npm`, `uv`), `archives::release` | `neotales-exec` 0.1 for CLI process execution (optional per backend; `archives::release` has no process dependency) | Negligible (~few KB per module plus the small `neotales-exec` crate; LTO strips unreferenced functions) |
+| **Tier 0.5 (`+ serde` / `serde_json`)** | `unix::brew`, `lang-tools` (`bun`, `composer`, `pipx`, `pnpm`, `rv`) | `serde` / `serde_json` | Tiny (~50–100 KB shared across workspace) |
+| **Tier 1 (`+ libloading` FFI)** | `windows::winget-native` (`cfg(windows)` `ole32`/`combase`), `linux::*-native` (`apt`, `pacman`, `rpm`, `flatpak`) | `libloading` (`0.9`) only — no `windows-rs` metadata crate | Minimal (~15 KB vs several MB for full WinRT bindings) |
+| **Tier 2 (`+ zip` / `sha2`)** | `windows::installers-local` (MSI `/a` admin extract, MSIX/AppX OPC ZIP extract, Squirrel `.nupkg`, NSIS, Inno, WiX Burn), `archives` dependencies for archive extraction (without HTTPS) | Pure-Rust `zip`, `sha2`, `tempfile`, `neotales-exec`, `flate2`, `tar`, `xz2`, `bzip2` (zero HTTP/TLS until the download feature is selected) | Small–Moderate (~150 KB for the Windows extractor; archive formats add their compression crates) |
+| **Tier 3 (`+ HTTPS / rustls / tar`)** | `windows::installers-https`, `linux::aur`, `archives::{archive,github,gitlab,aqua}` (including raw HTTPS binary install and DNS-pinned SSRF checks) | `reqwest` (`rustls`), `rustls`, `tar`, `flate2`, `xz2`, `bzip2`, `serde-saphyr` | Largest stack (~2–4 MB stripped, shared once across workspace) |
 
 ## Usage
 
@@ -23,3 +23,7 @@ modules and dependency trees they enable.
 - **`neotales-ospm-linux-shims`** (`LGPL-2.1-or-later`) is strictly separated from `neotales-ospm`
   and `neotales-ospm-linux`; compile it as a standalone `cdylib` (`--features all-dynamic`
   or `all`) and load it dynamically at runtime via `neotales-ospm-linux::{apt,pacman,rpm,flatpak}`.
+- **`neotales-exec`** is a workspace dependency (`0.1`) and is optional in crates whose features
+  select process backends (`archives::archive`, Linux/Windows/Unix CLI features, and
+  `lang-tools` tool features). `--no-default-features` therefore pulls no `neotales-exec`
+  dependency, and `neotales-ospm-unix` enables it only per selected backend feature.

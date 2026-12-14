@@ -9,10 +9,7 @@ fn asset(name: &str) -> Asset {
     }
 }
 fn target(os: &str, arch: &str) -> Target {
-    Target {
-        os: os.into(),
-        arch: arch.into(),
-    }
+    Target::new(os, arch)
 }
 
 #[test]
@@ -64,10 +61,7 @@ fn rejects_ambiguous_assets_and_cross_arch() {
 #[test]
 fn explicit_template_and_mappings() {
     let assets = [asset("tool-v1.2-darwin-arm64.zip")];
-    let mut options = AssetOptions {
-        template: Some("tool-{version}-{os}-{arch}.zip".into()),
-        ..Default::default()
-    };
+    let mut options = AssetOptions::new().with_template("tool-{version}-{os}-{arch}.zip");
     options.os_mapping.insert("macos".into(), "darwin".into());
     options
         .arch_mapping
@@ -89,5 +83,43 @@ fn explicit_template_and_mappings() {
     assert_eq!(
         select_asset(&assets, &target("macos", "aarch64"), "v1.2", &options),
         Err(SelectionError::InvalidTemplate)
+    );
+}
+
+#[test]
+fn unicode_asset_names_never_panic_and_match_exactly() {
+    let assets = [
+        asset("tool-日本語-linux-x86_64.tar.gz"),
+        asset("app-é-v1.zip"),
+        asset("ééa"),
+    ];
+    assert_eq!(
+        select_asset(
+            &assets,
+            &target("linux", "x86_64"),
+            "v1",
+            &AssetOptions::default()
+        )
+        .unwrap()
+        .name,
+        "tool-日本語-linux-x86_64.tar.gz"
+    );
+    let exact = AssetOptions::new().with_exact_name("app-é-v1.zip");
+    assert_eq!(
+        select_asset(&assets, &target("macos", "aarch64"), "v1", &exact)
+            .unwrap()
+            .name,
+        "app-é-v1.zip"
+    );
+    assert_eq!(
+        select_asset(
+            &assets,
+            &target("linux", "x86_64"),
+            "v1",
+            &AssetOptions::new().with_exact_name("ééa")
+        )
+        .unwrap()
+        .name,
+        "ééa"
     );
 }

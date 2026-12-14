@@ -7,10 +7,7 @@ use std::path::Path;
 const SHA: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
 fn target(os: &str, arch: &str) -> Target {
-    Target {
-        os: os.into(),
-        arch: arch.into(),
-    }
+    Target::new(os, arch)
 }
 
 fn plan_package(
@@ -748,4 +745,63 @@ fn install_rejects_cross_target_before_network() {
     let client = neotales_ospm_archives::github::Github::new().unwrap();
     let error = plan.install(&client).unwrap_err();
     assert!(matches!(error, Error::Target("cross-target installation")));
+}
+
+#[test]
+fn rejects_oversized_deep_and_anchor_heavy_yaml() {
+    let oversized = "a".repeat(16 * 1024 * 1024 + 1);
+    match Registry::parse(&oversized) {
+        Err(Error::Yaml(message)) => assert!(message.contains("size limit"), "{message}"),
+        other => panic!("expected size-limit error, got {other:?}"),
+    }
+
+    let deep = format!("packages: {}1{}", "[".repeat(64), "]".repeat(64));
+    match Registry::parse(&deep) {
+        Err(Error::Yaml(message)) => {
+            let lower = message.to_ascii_lowercase();
+            assert!(
+                lower.contains("depth") || lower.contains("budget") || lower.contains("recursion"),
+                "{message}"
+            );
+        }
+        other => panic!("expected depth error, got {other:?}"),
+    }
+
+    let recipe_header = "packages:\n  - type: github_release\n    repo_owner: org\n    repo_name: app\n    asset: app.tar.gz\n    format: tar.gz\n    search_words:\n";
+    let mut anchored = String::from(recipe_header);
+    for index in 0..256 {
+        anchored.push_str(&format!("      - &a{index} word\n"));
+    }
+    match Registry::parse(&anchored) {
+        Err(Error::Yaml(message)) => {
+            let lower = message.to_ascii_lowercase();
+            assert!(
+                lower.contains("anchor") || lower.contains("budget"),
+                "{message}"
+            );
+        }
+        other => panic!("expected anchor budget error, got {other:?}"),
+    }
+
+    let mut aliased = String::from(recipe_header);
+    aliased.push_str("      - &base word\n");
+    for _ in 0..256 {
+        aliased.push_str("      - *base\n");
+    }
+    match Registry::parse(&aliased) {
+        Err(Error::Yaml(message)) => {
+            let lower = message.to_ascii_lowercase();
+            assert!(
+                lower.contains("alias") || lower.contains("budget"),
+                "{message}"
+            );
+        }
+        other => panic!("expected alias budget error, got {other:?}"),
+    }
+}
+
+#[test]
+fn aqua_error_source_exposes_github_cause() {
+    let error = Error::Github(neotales_ospm_archives::github::Error::ResponseTooLarge);
+    assert!(std::error::Error::source(&error).is_some());
 }

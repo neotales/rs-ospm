@@ -3,7 +3,8 @@
 use std::io::{Cursor, Write};
 
 use neotales_ospm_archives::archive::{
-    DEFAULT_METADATA_LIMIT, Format, InstallError, InstallOptions, Selector, install_reader,
+    BinaryInstallRequest, DEFAULT_METADATA_LIMIT, Format, HttpsArchiveRecipe, InstallError,
+    InstallOptions, Selector, install_binary_reader, install_https_binary, install_reader,
     install_verified_archive,
 };
 use sha2::{Digest, Sha256};
@@ -475,10 +476,11 @@ fn failing_explicit_command_keeps_installed_file() {
     use neotales_ospm_archives::archive::PostInstall;
     let dir = tempfile::tempdir().unwrap();
     let mut opts = options(dir.path(), Format::Tar);
-    opts.post_install = Some(PostInstall {
-        program: "/bin/sh".into(),
-        args: vec!["-c".into(), "exit 9".into()],
-    });
+    opts.post_install = Some(
+        PostInstall::new("/bin/sh")
+            .with_arg("-c")
+            .with_arg("exit 9"),
+    );
     assert!(matches!(
         install(&tar_bytes(&[("bin/tool", b"binary")]), &opts),
         Err(InstallError::PostInstallFailed { .. })
@@ -492,10 +494,7 @@ fn post_install_spawn_failure_reports_installed_file() {
     use neotales_ospm_archives::archive::PostInstall;
     let dir = tempfile::tempdir().unwrap();
     let mut opts = options(dir.path(), Format::Tar);
-    opts.post_install = Some(PostInstall {
-        program: "/nonexistent/neotales-ospm-missing".into(),
-        args: vec![],
-    });
+    opts.post_install = Some(PostInstall::new("/nonexistent/neotales-ospm-missing"));
     let installed = dir.path().join("tool");
     match install(&tar_bytes(&[("bin/tool", b"binary")]), &opts) {
         Err(InstallError::PostInstallSpawnFailed {
@@ -552,10 +551,8 @@ mod archive_script {
         let mut opts = options(dir, Format::Tar);
         opts.grep = Selector::Glob("bin/tool".into());
         opts.sha256 = digest(archive);
-        opts.archive_script = Some(ArchiveScript {
-            selector: Selector::Glob(selector.into()),
-            args,
-        });
+        opts.archive_script =
+            Some(ArchiveScript::new(Selector::Glob(selector.into())).with_args(args));
         opts
     }
 
@@ -610,10 +607,10 @@ mod archive_script {
         let mut opts = options(dir.path(), Format::Zip);
         opts.grep = Selector::Glob("bin/tool".into());
         opts.sha256 = digest(&archive);
-        opts.archive_script = Some(ArchiveScript {
-            selector: Selector::Glob("scripts/install.sh".into()),
-            args: vec![marker.clone().into_os_string()],
-        });
+        opts.archive_script = Some(
+            ArchiveScript::new(Selector::Glob("scripts/install.sh".into()))
+                .with_arg(marker.clone().into_os_string()),
+        );
         let installed = install_reader(Cursor::new(&archive), &opts).unwrap();
         assert_eq!(std::fs::read(installed).unwrap(), b"binary");
         assert_eq!(std::fs::read(marker).unwrap(), b"ran");
@@ -836,11 +833,137 @@ mod archive_script {
         let mut opts = options(dir.path(), Format::Tar);
         opts.grep = Selector::Glob("bin/tool".into());
         opts.sha256 = digest(&archive);
-        opts.archive_script = Some(ArchiveScript {
-            selector: Selector::Regex(r"^scripts/install\.exe\.sh$".into()),
-            args: vec![marker.clone().into_os_string()],
-        });
+        opts.archive_script = Some(
+            ArchiveScript::new(Selector::Regex(r"^scripts/install\.exe\.sh$".into()))
+                .with_arg(marker.clone().into_os_string()),
+        );
         install_reader(Cursor::new(&archive), &opts).unwrap();
         assert_eq!(std::fs::read(marker).unwrap(), b"ran");
     }
+}
+
+#[test]
+fn binary_reader_installs_verified_file_and_rejects_checksum_mismatch() {
+    let dir = tempfile::tempdir().unwrap();
+    let bytes = b"raw binary payload";
+    let request = BinaryInstallRequest::new(dir.path(), "tool", sha256_hex(bytes));
+    let path = install_binary_reader(Cursor::new(bytes.as_slice()), &request).unwrap();
+    assert_eq!(path, dir.path().join("tool"));
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let bad = BinaryInstallRequest::new(dir.path(), "tool", "0".repeat(64));
+    assert!(matches!(
+        install_binary_reader(Cursor::new(bytes.as_slice()), &bad),
+        Err(InstallError::ChecksumMismatch)
+    ));
+    assert!(std::fs::read_dir(dir.path()).unwrap().next().is_none());
+
+    let dir = tempfile::tempdir().unwrap();
+    let plain =
+        BinaryInstallRequest::new(dir.path(), "plain", sha256_hex(bytes)).with_executable(false);
+    let path = install_binary_reader(Cursor::new(bytes.as_slice()), &plain).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o111,
+            0
+        );
+    }
+}
+
+#[test]
+fn binary_reader_refuses_overwrite_bad_names_and_oversized_streams() {
+    let bytes = b"new binary";
+    let dir = tempfile::tempdir().unwrap();
+    let destination = dir.path().join("tool");
+    std::fs::write(&destination, b"existing").unwrap();
+    let request = BinaryInstallRequest::new(dir.path(), "tool", sha256_hex(bytes));
+    assert!(matches!(
+        install_binary_reader(Cursor::new(bytes.as_slice()), &request),
+        Err(InstallError::Io(_))
+    ));
+    assert_eq!(std::fs::read(&destination).unwrap(), b"existing");
+
+    let dir = tempfile::tempdir().unwrap();
+    for bad_name in ["", ".", "..", "a/b", "a\\b", "a\0b", "a\nb", "a\tb"] {
+        let request = BinaryInstallRequest::new(dir.path(), bad_name, sha256_hex(bytes));
+        assert!(
+            matches!(
+                install_binary_reader(Cursor::new(bytes.as_slice()), &request),
+                Err(InstallError::Invalid(_))
+            ),
+            "accepted {bad_name:?}"
+        );
+    }
+    assert!(std::fs::read_dir(dir.path()).unwrap().next().is_none());
+
+    let dir = tempfile::tempdir().unwrap();
+    let request =
+        BinaryInstallRequest::new(dir.path(), "tool", sha256_hex(bytes)).with_max_download_bytes(4);
+    assert!(matches!(
+        install_binary_reader(Cursor::new(bytes.as_slice()), &request),
+        Err(InstallError::SizeLimit)
+    ));
+    assert!(std::fs::read_dir(dir.path()).unwrap().next().is_none());
+}
+
+#[test]
+fn binary_https_request_validates_ssrf_urls_before_network() {
+    let dir = tempfile::tempdir().unwrap();
+    let digest = "0".repeat(64);
+    for blocked in [
+        "http://example.org/tool",
+        "https://user@example.org/tool",
+        "https://127.0.0.1/tool",
+        "https://0.0.0.0/tool",
+        "https://198.18.0.1/tool",
+        "https://[64:ff9b::1]/tool",
+        "https://localhost/tool",
+        "https://localhost./tool",
+        "https://sub.localhost./tool",
+    ] {
+        let request = BinaryInstallRequest::for_url(blocked, dir.path(), "tool", &digest);
+        assert!(
+            matches!(
+                install_https_binary(&request),
+                Err(InstallError::Invalid(_))
+            ),
+            "accepted {blocked:?}"
+        );
+    }
+    let missing = BinaryInstallRequest::new(dir.path(), "tool", digest);
+    assert!(matches!(
+        install_https_binary(&missing),
+        Err(InstallError::Invalid(_))
+    ));
+    let zero_timeout = BinaryInstallRequest::for_url(
+        "https://example.org/tool",
+        dir.path(),
+        "tool",
+        "0".repeat(64),
+    )
+    .with_timeout(std::time::Duration::ZERO);
+    assert!(matches!(
+        install_https_binary(&zero_timeout),
+        Err(InstallError::Invalid(_))
+    ));
+}
+
+#[test]
+fn https_archive_recipe_wraps_existing_install_surface() {
+    let dir = tempfile::tempdir().unwrap();
+    let options = options(dir.path(), Format::Tar);
+    let recipe = HttpsArchiveRecipe::new("https://localhost./tool.tar", options);
+    assert_eq!(recipe.url, "https://localhost./tool.tar");
+    assert!(matches!(recipe.install(), Err(InstallError::Invalid(_))));
 }

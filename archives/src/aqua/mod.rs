@@ -301,6 +301,7 @@ struct Effective {
 /// release as the asset is not an independent trust source, so installation
 /// never uses it. [`Recipe::plan`] still requires a trusted SHA-256 supplied by
 /// the caller, and `algorithm` may name a digest this crate does not compute.
+#[non_exhaustive]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct UpstreamChecksum {
     /// Source kind: `github_release` or `http`.
@@ -320,6 +321,10 @@ pub struct UpstreamChecksum {
 }
 
 /// A resolved single-file installation plan.
+///
+/// Construct plans with [`Recipe::plan`]. The struct is non-exhaustive so
+/// additional resolved fields can be added without breaking callers.
+#[non_exhaustive]
 #[derive(Debug)]
 pub struct Plan {
     /// GitHub repository owner.
@@ -341,6 +346,7 @@ pub struct Plan {
 }
 
 /// Failure parsing, planning, or installing a recipe.
+#[non_exhaustive]
 #[derive(Debug)]
 pub enum Error {
     /// Registry YAML is malformed or contains unsupported fields.
@@ -365,10 +371,59 @@ impl fmt::Display for Error {
         }
     }
 }
-impl std::error::Error for Error {}
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Github(error) => Some(error),
+            Self::Yaml(_) | Self::Package | Self::Unsupported(_) | Self::Target(_) => None,
+        }
+    }
+}
+
+/// Alias for the Aqua recipe error type.
+pub type AquaError = Error;
 
 /// Maximum size accepted when parsing an Aqua registry YAML document.
 const MAX_REGISTRY_YAML_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum YAML nesting depth accepted for one registry document.
+const MAX_REGISTRY_YAML_DEPTH: usize = 32;
+/// Maximum parsed YAML events accepted for one registry document.
+const MAX_REGISTRY_YAML_EVENTS: usize = 500_000;
+/// Maximum parsed YAML nodes accepted for one registry document.
+const MAX_REGISTRY_YAML_NODES: usize = 100_000;
+/// Maximum YAML anchors accepted for one registry document.
+const MAX_REGISTRY_YAML_ANCHORS: usize = 128;
+/// Maximum YAML aliases accepted for one registry document.
+const MAX_REGISTRY_YAML_ALIASES: usize = 128;
+/// Maximum retained anchor-event copies accepted for one registry document.
+const MAX_REGISTRY_ANCHOR_EVENTS: usize = 10_000;
+/// Maximum retained anchor payload bytes accepted for one registry document.
+const MAX_REGISTRY_ANCHOR_BYTES: usize = 1024 * 1024;
+/// Maximum total scalar bytes accepted for one registry document.
+const MAX_REGISTRY_SCALAR_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum aliases replayed during deserialization of one registry document.
+const MAX_REGISTRY_REPLAYED_EVENTS: usize = 10_000;
+
+fn registry_yaml_options() -> serde_saphyr::Options {
+    let mut budget = serde_saphyr::Budget::default();
+    budget.max_documents = 1;
+    budget.max_depth = MAX_REGISTRY_YAML_DEPTH;
+    budget.flow_nesting_limit = MAX_REGISTRY_YAML_DEPTH;
+    budget.max_events = MAX_REGISTRY_YAML_EVENTS;
+    budget.max_nodes = MAX_REGISTRY_YAML_NODES;
+    budget.max_anchors = MAX_REGISTRY_YAML_ANCHORS;
+    budget.max_aliases = MAX_REGISTRY_YAML_ALIASES;
+    budget.max_recorded_anchor_events = MAX_REGISTRY_ANCHOR_EVENTS;
+    budget.max_recorded_anchor_bytes = MAX_REGISTRY_ANCHOR_BYTES;
+    budget.max_total_scalar_bytes = MAX_REGISTRY_SCALAR_BYTES;
+    budget.max_merge_keys = 64;
+    let mut options = serde_saphyr::Options::default();
+    options.budget = Some(budget);
+    options.alias_limits.max_total_replayed_events = MAX_REGISTRY_REPLAYED_EVENTS;
+    options.alias_limits.max_replay_stack_depth = 16;
+    options.alias_limits.max_alias_expansions_per_anchor = 64;
+    options
+}
 
 impl Registry {
     /// Parse a registry.
@@ -381,7 +436,8 @@ impl Registry {
         if yaml.len() > MAX_REGISTRY_YAML_BYTES {
             return Err(Error::Yaml("registry YAML exceeds size limit".to_owned()));
         }
-        serde_saphyr::from_str(yaml).map_err(|e| Error::Yaml(e.to_string()))
+        serde_saphyr::from_str_with_options(yaml, registry_yaml_options())
+            .map_err(|e| Error::Yaml(e.to_string()))
     }
 
     /// Select one recipe by its `owner/repository` identifier.
@@ -749,10 +805,7 @@ impl Plan {
         let release = client
             .release(&self.owner, &self.repository, Some(&self.tag))
             .map_err(Error::Github)?;
-        let selection = AssetOptions {
-            exact_name: Some(self.asset.clone()),
-            ..Default::default()
-        };
+        let selection = AssetOptions::new().with_exact_name(self.asset.clone());
         release
             .install(&self.target, &selection, &self.install)
             .map_err(Error::Github)

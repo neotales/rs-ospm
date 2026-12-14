@@ -1,17 +1,55 @@
-//! Verified archive download and single-file installation.
+//! Verified archive and raw-binary download and single-file installation.
+//!
+//! # Resource contract
+//!
+//! Downloads, extraction, and installation are bounded at every stage:
+//!
+//! - **Download:** [`DEFAULT_DOWNLOAD_LIMIT`] (512 MiB) caps streamed bytes for
+//!   both archives and raw binaries; an oversized `Content-Length` is rejected
+//!   before reading the body.
+//! - **Extracted file:** [`DEFAULT_FILE_LIMIT`] (256 MiB) caps one selected
+//!   executable or archive script.
+//! - **Tar scan budget:** [`DEFAULT_SCAN_LIMIT`] (2 GiB) caps all decompressed
+//!   tar bytes read in one install, including skipped members, headers,
+//!   padding, and metadata. The executable and optional archive-script scans
+//!   share this budget.
+//! - **ZIP metadata:** `MAX_ZIP_ENTRIES` (65,536) bounds the central-directory
+//!   entry count; duplicate member names are rejected. Each entry name is
+//!   charged to the scan budget.
+//! - **Tar metadata:** [`DEFAULT_METADATA_LIMIT`] (64 KiB) caps one GNU
+//!   long-name or long-link body; PAX extended headers and GNU sparse members
+//!   are rejected, and the XZ decoder has a 128 MiB memory cap.
+//! - **Selection patterns:** regex NFA/DFA memory is capped at 64 KiB.
+//! - **Temporary disk usage:** the downloaded stream is staged in the OS
+//!   temporary directory while hashing (up to the download limit). Extraction
+//!   stages the selected executable in the destination directory and an
+//!   optional archive script in a private temporary directory (each up to the
+//!   file limit). A raw binary install stages only one file in the destination
+//!   directory.
+//! - **Checksum before extraction:** [`install_https`] and [`install_reader`]
+//!   stream to temporary storage and verify the trusted SHA-256 digest in
+//!   constant time before any archive is parsed or persisted.
+//!   [`install_verified_archive`] skips digest verification by contract, and
+//!   [`install_https_binary`] / [`install_binary_reader`] verify before
+//!   `persist_noclobber`.
+//! - **Network policy:** HTTPS only, no URL credentials, at most
+//!   `MAX_REDIRECTS` (10) redirects, and every resolved address is checked against
+//!   the shared IANA non-global IP ranges before the HTTP client connects.
 use std::cell::Cell;
 use std::error::Error;
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs::File;
 use std::io::{self, Read, Seek, Write};
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::path::{Component, Path, PathBuf};
-use std::process::ExitStatus;
-use std::sync::OnceLock;
+use std::process::{ExitStatus, Stdio};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use globset::{Glob, GlobMatcher};
 use neotales_exec::Command;
+use neotales_ospm_core::{is_localhost_hostname, is_non_global_ip, sanitize_stderr};
 use regex::{Regex, RegexBuilder};
 use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
@@ -41,6 +79,7 @@ pub const DEFAULT_SCAN_LIMIT: u64 = 2 * 1024 * 1024 * 1024;
 pub const DEFAULT_METADATA_LIMIT: u64 = 64 * 1024;
 
 /// Supported archive formats. `tar.xz` is the XZ-compressed tar format.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Format {
     /// ZIP archive.
@@ -56,6 +95,7 @@ pub enum Format {
 }
 
 /// Select an archive member by matching its entire path.
+#[non_exhaustive]
 #[derive(Clone, Debug)]
 pub enum Selector {
     /// Glob pattern, using `/` as the archive path separator.
@@ -68,12 +108,39 @@ pub enum Selector {
 ///
 /// This command is not run through a shell. It can execute arbitrary code
 /// with the caller's privileges; only use trusted commands and arguments.
+#[non_exhaustive]
 #[derive(Clone, Debug)]
 pub struct PostInstall {
     /// Program path or executable resolved through PATH.
     pub program: PathBuf,
     /// Arguments passed directly to the program.
     pub args: Vec<OsString>,
+}
+
+impl PostInstall {
+    /// Creates a post-install command for `program` with no arguments.
+    pub fn new(program: impl Into<PathBuf>) -> Self {
+        Self {
+            program: program.into(),
+            args: Vec::new(),
+        }
+    }
+
+    /// Appends one literal argument.
+    pub fn with_arg(mut self, arg: impl Into<OsString>) -> Self {
+        self.args.push(arg.into());
+        self
+    }
+
+    /// Appends literal arguments.
+    pub fn with_args<I, S>(mut self, args: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<OsString>,
+    {
+        self.args.extend(args.into_iter().map(Into::into));
+        self
+    }
 }
 
 /// A script that the archive itself provides, selected for explicit execution.
@@ -99,6 +166,7 @@ pub struct PostInstall {
 ///
 /// The selector is used verbatim: [`InstallOptions::normalize_exe_suffix`] does
 /// not apply to archive-script selectors.
+#[non_exhaustive]
 #[derive(Clone, Debug)]
 pub struct ArchiveScript {
     /// Glob or regular expression selecting exactly one regular file.
@@ -115,9 +183,29 @@ impl ArchiveScript {
             args: Vec::new(),
         }
     }
+
+    /// Appends one literal argument passed to the script.
+    pub fn with_arg(mut self, arg: impl Into<OsString>) -> Self {
+        self.args.push(arg.into());
+        self
+    }
+
+    /// Appends literal arguments passed to the script.
+    pub fn with_args<I, S>(mut self, args: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<OsString>,
+    {
+        self.args.extend(args.into_iter().map(Into::into));
+        self
+    }
 }
 
 /// Options for one verified archive installation.
+///
+/// Construct with [`InstallOptions::new`] and adjust fields or use the
+/// `with_*` builders. The struct is non-exhaustive so new limits can be added.
+#[non_exhaustive]
 #[derive(Clone, Debug)]
 pub struct InstallOptions {
     /// Archive format; supplied explicitly rather than inferred from an untrusted URL.
@@ -180,9 +268,64 @@ impl InstallOptions {
             archive_script: None,
         }
     }
+
+    /// Sets the optional destination filename.
+    pub fn with_rename(mut self, rename: impl Into<String>) -> Self {
+        self.rename = Some(rename.into());
+        self
+    }
+
+    /// Replaces the expected SHA-256 digest.
+    pub fn with_sha256(mut self, sha256: impl Into<String>) -> Self {
+        self.sha256 = sha256.into();
+        self
+    }
+
+    /// Sets the compressed download limit in bytes.
+    pub fn with_max_download_bytes(mut self, bytes: u64) -> Self {
+        self.max_download_bytes = bytes;
+        self
+    }
+
+    /// Sets the extracted file limit in bytes.
+    pub fn with_max_file_bytes(mut self, bytes: u64) -> Self {
+        self.max_file_bytes = bytes;
+        self
+    }
+
+    /// Sets the decompressed tar scan budget in bytes.
+    pub fn with_max_scan_bytes(mut self, bytes: u64) -> Self {
+        self.max_scan_bytes = bytes;
+        self
+    }
+
+    /// Sets the GNU tar metadata limit in bytes.
+    pub fn with_max_metadata_bytes(mut self, bytes: u64) -> Self {
+        self.max_metadata_bytes = bytes;
+        self
+    }
+
+    /// Enables or disables non-Windows `.exe` suffix normalization.
+    pub fn with_normalize_exe_suffix(mut self, normalize: bool) -> Self {
+        self.normalize_exe_suffix = normalize;
+        self
+    }
+
+    /// Sets the optional post-install command.
+    pub fn with_post_install(mut self, post_install: PostInstall) -> Self {
+        self.post_install = Some(post_install);
+        self
+    }
+
+    /// Sets the optional archive-provided script.
+    pub fn with_archive_script(mut self, script: ArchiveScript) -> Self {
+        self.archive_script = Some(script);
+        self
+    }
 }
 
 /// An installation or verification failure.
+#[non_exhaustive]
 #[derive(Debug)]
 pub enum InstallError {
     /// An input or destination was invalid.
@@ -211,6 +354,8 @@ pub enum InstallError {
         status: ExitStatus,
         /// Destination that was already installed.
         installed: PathBuf,
+        /// Sanitized captured stderr from the failed command.
+        stderr: String,
     },
     /// The explicit post-install command could not be started after the file
     /// was installed.
@@ -226,6 +371,8 @@ pub enum InstallError {
         status: ExitStatus,
         /// Destination that was already installed.
         installed: PathBuf,
+        /// Sanitized captured stderr from the failed script.
+        stderr: String,
     },
     /// The explicitly requested archive script could not be started after the
     /// file was installed.
@@ -249,21 +396,35 @@ impl fmt::Display for InstallError {
             Self::ScanLimit => f.write_str("archive scan limit exceeded"),
             Self::NoMatch => f.write_str("no archive member matched"),
             Self::MultipleMatches => f.write_str("multiple archive members matched"),
-            Self::PostInstallFailed { status, installed } => write!(
-                f,
-                "post-install command failed after installing {}: {status}",
-                installed.display()
-            ),
+            Self::PostInstallFailed {
+                status,
+                installed,
+                stderr,
+            } => {
+                write!(
+                    f,
+                    "post-install command failed after installing {}: {status}",
+                    installed.display()
+                )?;
+                write_command_stderr(f, stderr)
+            }
             Self::PostInstallSpawnFailed { source, installed } => write!(
                 f,
                 "post-install command could not start after installing {}: {source}",
                 installed.display()
             ),
-            Self::ScriptFailed { status, installed } => write!(
-                f,
-                "archive script failed after installing {}: {status}",
-                installed.display()
-            ),
+            Self::ScriptFailed {
+                status,
+                installed,
+                stderr,
+            } => {
+                write!(
+                    f,
+                    "archive script failed after installing {}: {status}",
+                    installed.display()
+                )?;
+                write_command_stderr(f, stderr)
+            }
             Self::ScriptSpawnFailed { source, installed } => write!(
                 f,
                 "archive script could not start after installing {}: {source}",
@@ -284,6 +445,19 @@ impl Error for InstallError {
         }
     }
 }
+/// Writes a sanitized child stderr suffix when one was captured.
+fn write_command_stderr(f: &mut fmt::Formatter<'_>, stderr: &str) -> fmt::Result {
+    let trimmed = stderr.trim();
+    if trimmed.is_empty() {
+        Ok(())
+    } else {
+        write!(f, ": {trimmed}")
+    }
+}
+
+/// Alias for the archive and binary installation error type.
+pub type ArchiveError = InstallError;
+
 impl From<io::Error> for InstallError {
     fn from(e: io::Error) -> Self {
         Self::Io(e)
@@ -562,36 +736,124 @@ fn constant_time_eq_32(a: &[u8], b: &[u8; 32]) -> bool {
     diff == 0
 }
 
-fn is_forbidden_ipv4(ip: std::net::Ipv4Addr, allow_loopback: bool) -> bool {
-    let o = ip.octets();
-    let is_cgnat = o[0] == 100 && (o[1] & 0b1100_0000) == 64;
-    if ip.is_loopback() {
-        return !allow_loopback;
+/// Stream bytes into `dest` while hashing, enforcing `max_bytes`, and verify
+/// the expected digest in constant time before returning.
+fn write_bounded_verified(
+    mut reader: impl Read,
+    max_bytes: u64,
+    expected: &[u8; 32],
+    dest: &mut NamedTempFile,
+) -> Result<(), InstallError> {
+    let mut hasher = Sha256::new();
+    let mut total = 0u64;
+    let mut buffer = [0u8; 32 * 1024];
+    loop {
+        let count = reader.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        total = total
+            .checked_add(count as u64)
+            .ok_or(InstallError::SizeLimit)?;
+        if total > max_bytes {
+            return Err(InstallError::SizeLimit);
+        }
+        hasher.update(&buffer[..count]);
+        dest.write_all(&buffer[..count])?;
     }
-    ip.is_private()
-        || ip.is_link_local()
-        || ip.is_unspecified()
-        || ip.is_multicast()
-        || ip.is_broadcast()
-        || ip.is_documentation()
-        || is_cgnat
+    if !constant_time_eq_32(&hasher.finalize(), expected) {
+        return Err(InstallError::ChecksumMismatch);
+    }
+    Ok(())
 }
 
-fn is_forbidden_ip(ip: std::net::IpAddr, allow_loopback: bool) -> bool {
+fn is_loopback_ip(ip: IpAddr) -> bool {
     match ip {
-        std::net::IpAddr::V4(v4) => is_forbidden_ipv4(v4, allow_loopback),
-        std::net::IpAddr::V6(v6) => {
-            if let Some(v4) = v6.to_ipv4_mapped() {
-                return is_forbidden_ipv4(v4, allow_loopback);
-            }
-            if v6.is_loopback() {
-                return !allow_loopback;
-            }
-            let seg0 = v6.segments()[0];
-            let is_ula = (seg0 & 0xfe00) == 0xfc00;
-            let is_link_local = (seg0 & 0xffc0) == 0xfe80;
-            v6.is_unspecified() || v6.is_multicast() || is_ula || is_link_local
+        IpAddr::V4(v4) => v4.is_loopback(),
+        IpAddr::V6(v6) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
         }
+    }
+}
+
+fn is_blocked_ip(ip: IpAddr, allow_loopback: bool) -> bool {
+    if allow_loopback && is_loopback_ip(ip) {
+        false
+    } else {
+        is_non_global_ip(ip)
+    }
+}
+
+/// Validate a resolved address list, rejecting every non-global address.
+///
+/// Loopback is accepted only when `allow_loopback` is enabled for an explicit
+/// test or override client; production HTTPS clients pass `false`, which still
+/// rejects loopback along with every other non-global IANA range.
+fn validate_resolved_addresses(
+    addresses: &[SocketAddr],
+    allow_loopback: bool,
+) -> Result<(), io::Error> {
+    if addresses.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "hostname resolved to no addresses",
+        ));
+    }
+    if addresses
+        .iter()
+        .any(|address| is_blocked_ip(address.ip(), allow_loopback))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "hostname resolved to a non-global IP address",
+        ));
+    }
+    Ok(())
+}
+
+/// DNS resolver wrapper that pins every resolved address after validation.
+///
+/// The HTTP client receives only addresses that passed [`is_non_global_ip`], so
+/// a hostname cannot pass URL validation and then resolve to loopback, private,
+/// link-local, multicast, documentation, NAT64, 6to4, or other reserved space.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PinnedResolver {
+    allow_loopback: bool,
+}
+
+impl PinnedResolver {
+    /// Creates a resolver; `allow_loopback` is reserved for explicit test use.
+    pub(crate) const fn new(allow_loopback: bool) -> Self {
+        Self { allow_loopback }
+    }
+
+    fn resolve_now(&self, host: &str) -> Result<Vec<SocketAddr>, io::Error> {
+        let bare = host
+            .trim_end_matches('.')
+            .strip_prefix('[')
+            .and_then(|rest| rest.strip_suffix(']'))
+            .unwrap_or(host.trim_end_matches('.'));
+        if bare.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "empty DNS hostname",
+            ));
+        }
+        let addresses: Vec<SocketAddr> = (bare, 0u16).to_socket_addrs()?.collect();
+        validate_resolved_addresses(&addresses, self.allow_loopback)?;
+        Ok(addresses)
+    }
+}
+
+impl reqwest::dns::Resolve for PinnedResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_owned();
+        let resolver = *self;
+        let result = resolver.resolve_now(&host);
+        let resolving = result
+            .map(|addresses| Box::new(addresses.into_iter()) as reqwest::dns::Addrs)
+            .map_err(|error| Box::new(error) as Box<dyn Error + Send + Sync>);
+        Box::pin(std::future::ready(resolving))
     }
 }
 
@@ -609,36 +871,52 @@ pub(crate) fn validate_https_url(url: &reqwest::Url, allow_loopback: bool) -> bo
     if host.is_empty() {
         return false;
     }
-    let bare_ip = host
+    let trimmed = host.trim_end_matches('.');
+    let bare_ip = trimmed
         .strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(host);
-    if let Ok(ip) = bare_ip.parse::<std::net::IpAddr>() {
-        return !is_forbidden_ip(ip, allow_loopback);
+        .unwrap_or(trimmed);
+    if let Ok(ip) = bare_ip.parse::<IpAddr>() {
+        return !is_blocked_ip(ip, allow_loopback);
     }
-    allow_loopback
-        || (!host.eq_ignore_ascii_case("localhost")
-            && !host.to_ascii_lowercase().ends_with(".localhost"))
+    if is_localhost_hostname(host) {
+        return allow_loopback;
+    }
+    true
+}
+
+fn build_https_client(
+    timeout: Duration,
+    allow_loopback: bool,
+) -> Result<reqwest::blocking::Client, InstallError> {
+    if timeout.is_zero() {
+        return Err(InstallError::Invalid(
+            "download timeout must be greater than zero",
+        ));
+    }
+    let connect_timeout = Duration::from_secs(30).min(timeout);
+    reqwest::blocking::Client::builder()
+        .https_only(true)
+        .connect_timeout(connect_timeout)
+        .timeout(timeout)
+        .dns_resolver(Arc::new(PinnedResolver::new(allow_loopback)))
+        .redirect(reqwest::redirect::Policy::custom(move |attempt| {
+            if attempt.previous().len() > MAX_REDIRECTS
+                || !validate_https_url(attempt.url(), allow_loopback)
+            {
+                attempt.stop()
+            } else {
+                attempt.follow()
+            }
+        }))
+        .build()
+        .map_err(|e| InstallError::Http(e.without_url()))
 }
 
 fn shared_https_client() -> Result<&'static reqwest::blocking::Client, InstallError> {
     static CLIENT: OnceLock<Result<reqwest::blocking::Client, String>> = OnceLock::new();
     match CLIENT.get_or_init(|| {
-        reqwest::blocking::Client::builder()
-            .https_only(true)
-            .connect_timeout(Duration::from_secs(30))
-            .timeout(Duration::from_secs(300))
-            .redirect(reqwest::redirect::Policy::custom(|attempt| {
-                if attempt.previous().len() > MAX_REDIRECTS
-                    || !validate_https_url(attempt.url(), false)
-                {
-                    attempt.stop()
-                } else {
-                    attempt.follow()
-                }
-            }))
-            .build()
-            .map_err(|e| e.without_url().to_string())
+        build_https_client(Duration::from_secs(300), false).map_err(|e| e.to_string())
     }) {
         Ok(client) => Ok(client),
         Err(_) => Err(InstallError::Invalid("failed to initialize HTTPS client")),
@@ -681,6 +959,245 @@ pub fn install_https(url: &str, options: &InstallOptions) -> Result<PathBuf, Ins
     install_reader(response, options)
 }
 
+/// Typed direct HTTPS archive request.
+///
+/// Wraps [`install_https`] with an explicit URL and [`InstallOptions`] so a
+/// caller can pass one validated recipe value around.
+#[non_exhaustive]
+#[derive(Clone, Debug)]
+pub struct HttpsArchiveRecipe {
+    /// HTTPS archive URL.
+    pub url: String,
+    /// Verified archive installation options.
+    pub install: InstallOptions,
+}
+
+impl HttpsArchiveRecipe {
+    /// Creates a recipe for one HTTPS archive URL and installation policy.
+    pub fn new(url: impl Into<String>, install: InstallOptions) -> Self {
+        Self {
+            url: url.into(),
+            install,
+        }
+    }
+
+    /// Downloads, verifies, and installs the recipe's archive.
+    pub fn install(&self) -> Result<PathBuf, InstallError> {
+        install_https(&self.url, &self.install)
+    }
+}
+
+/// Request for installing one verified raw binary over HTTPS or from a reader.
+///
+/// The digest is always supplied by a trusted source and verified in constant
+/// time before the staged file is persisted. The filename must be a single
+/// portable filename and the destination is never overwritten.
+#[non_exhaustive]
+#[derive(Clone, Debug)]
+pub struct BinaryInstallRequest {
+    url: Option<String>,
+    expected_sha256: String,
+    destination_dir: PathBuf,
+    binary_name: String,
+    max_download_bytes: u64,
+    timeout: Duration,
+    executable: bool,
+}
+
+impl BinaryInstallRequest {
+    /// Creates a request with default 512 MiB download limit, 300 s timeout,
+    /// and executable permissions enabled on Unix.
+    pub fn new(
+        destination_dir: impl Into<PathBuf>,
+        binary_name: impl Into<String>,
+        expected_sha256: impl Into<String>,
+    ) -> Self {
+        Self {
+            url: None,
+            expected_sha256: expected_sha256.into(),
+            destination_dir: destination_dir.into(),
+            binary_name: binary_name.into(),
+            max_download_bytes: DEFAULT_DOWNLOAD_LIMIT,
+            timeout: Duration::from_secs(300),
+            executable: true,
+        }
+    }
+
+    /// Creates a request bound to an HTTPS URL.
+    pub fn for_url(
+        url: impl Into<String>,
+        destination_dir: impl Into<PathBuf>,
+        binary_name: impl Into<String>,
+        expected_sha256: impl Into<String>,
+    ) -> Self {
+        Self::new(destination_dir, binary_name, expected_sha256).with_url(url)
+    }
+
+    /// Creates a request whose bytes will be supplied to [`install_binary_reader`].
+    pub fn for_reader(
+        destination_dir: impl Into<PathBuf>,
+        binary_name: impl Into<String>,
+        expected_sha256: impl Into<String>,
+    ) -> Self {
+        Self::new(destination_dir, binary_name, expected_sha256)
+    }
+
+    /// Sets the HTTPS download URL.
+    pub fn with_url(mut self, url: impl Into<String>) -> Self {
+        self.url = Some(url.into());
+        self
+    }
+
+    /// Replaces the trusted expected SHA-256 digest.
+    pub fn with_expected_sha256(mut self, digest: impl Into<String>) -> Self {
+        self.expected_sha256 = digest.into();
+        self
+    }
+
+    /// Replaces the trusted expected SHA-256 digest.
+    pub fn with_sha256(self, digest: impl Into<String>) -> Self {
+        self.with_expected_sha256(digest)
+    }
+
+    /// Sets the streamed download or reader byte limit.
+    pub fn with_max_download_bytes(mut self, bytes: u64) -> Self {
+        self.max_download_bytes = bytes;
+        self
+    }
+
+    /// Sets the HTTPS client timeout.
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    /// Enables or disables executable permissions (`0o755` / `0o644` on Unix).
+    pub fn with_executable(mut self, executable: bool) -> Self {
+        self.executable = executable;
+        self
+    }
+
+    /// Configured HTTPS URL, if any.
+    pub fn url(&self) -> Option<&str> {
+        self.url.as_deref()
+    }
+
+    /// Configured destination filename.
+    pub fn binary_name(&self) -> &str {
+        &self.binary_name
+    }
+
+    /// Configured trusted expected SHA-256 digest.
+    pub fn expected_sha256(&self) -> &str {
+        &self.expected_sha256
+    }
+
+    /// Configured destination directory.
+    pub fn destination_dir(&self) -> &Path {
+        &self.destination_dir
+    }
+
+    /// Configured maximum streamed bytes.
+    pub fn max_download_bytes(&self) -> u64 {
+        self.max_download_bytes
+    }
+
+    /// Configured timeout.
+    pub fn timeout(&self) -> Duration {
+        self.timeout
+    }
+
+    /// Whether Unix executable permissions are requested.
+    pub fn executable(&self) -> bool {
+        self.executable
+    }
+}
+
+fn validate_binary_request(request: &BinaryInstallRequest) -> Result<[u8; 32], InstallError> {
+    let name = request.binary_name.as_str();
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains(['/', '\\', '\0'])
+        || name.chars().any(char::is_control)
+    {
+        return Err(InstallError::Invalid(
+            "binary_name must be a single filename",
+        ));
+    }
+    validate_name(name)?;
+    validate_digest(&request.expected_sha256)
+}
+
+/// Download a raw binary over HTTPS, verify its SHA-256, and install it.
+///
+/// Redirects are restricted to HTTPS. The destination must not exist and is
+/// created with `persist_noclobber` after the trusted digest matches. On Unix
+/// the installed file is `0o755` unless [`BinaryInstallRequest::with_executable`]
+/// disabled executable permissions.
+pub fn install_https_binary(request: &BinaryInstallRequest) -> Result<PathBuf, InstallError> {
+    let _ = validate_binary_request(request)?;
+    let Some(url) = request.url.as_deref() else {
+        return Err(InstallError::Invalid(
+            "binary install request has no HTTPS URL",
+        ));
+    };
+    let parsed = reqwest::Url::parse(url).map_err(|_| InstallError::Invalid("invalid URL"))?;
+    if parsed.scheme() != "https" {
+        return Err(InstallError::Invalid("HTTPS is required"));
+    }
+    if !validate_https_url(&parsed, false) {
+        return Err(InstallError::Invalid(
+            "HTTPS URL must not embed credentials or target private addresses",
+        ));
+    }
+    let client = build_https_client(request.timeout, false)?;
+    let response = client
+        .get(parsed)
+        .send()
+        .and_then(reqwest::blocking::Response::error_for_status)
+        .map_err(|e| InstallError::Http(e.without_url()))?;
+    if !response.status().is_success() {
+        return Err(InstallError::Invalid("HTTPS redirect was not followed"));
+    }
+    if response
+        .content_length()
+        .is_some_and(|len| len > request.max_download_bytes)
+    {
+        return Err(InstallError::SizeLimit);
+    }
+    install_binary_reader(response, request)
+}
+
+/// Verify a local or caller-provided raw binary stream and install it.
+///
+/// The stream is bounded by [`BinaryInstallRequest::max_download_bytes`] and
+/// its SHA-256 is verified in constant time before the staged file is
+/// persisted without clobbering an existing destination.
+pub fn install_binary_reader(
+    reader: impl Read,
+    request: &BinaryInstallRequest,
+) -> Result<PathBuf, InstallError> {
+    let expected = validate_binary_request(request)?;
+    let mut staged = NamedTempFile::new_in(&request.destination_dir)?;
+    write_bounded_verified(reader, request.max_download_bytes, &expected, &mut staged)?;
+    staged.as_file().flush()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = if request.executable { 0o755 } else { 0o644 };
+        staged
+            .as_file()
+            .set_permissions(std::fs::Permissions::from_mode(mode))?;
+    }
+    let name = validate_name(&request.binary_name)?;
+    let target = request.destination_dir.join(name);
+    staged
+        .persist_noclobber(&target)
+        .map_err(|e| InstallError::Io(e.error))?;
+    Ok(target)
+}
+
 /// Verify a local or caller-provided archive stream, then install one file.
 ///
 /// The stream is bounded by `max_download_bytes` and is never unpacked before
@@ -690,31 +1207,12 @@ pub fn install_https(url: &str, options: &InstallOptions) -> Result<PathBuf, Ins
 /// [`InstallOptions::archive_script`] selection. An archive script runs only
 /// after the digest matches and is bounded by `max_file_bytes`.
 pub fn install_reader(
-    mut reader: impl Read,
+    reader: impl Read,
     options: &InstallOptions,
 ) -> Result<PathBuf, InstallError> {
     let expected = validate_digest(&options.sha256)?;
     let mut archive = NamedTempFile::new()?;
-    let mut hasher = Sha256::new();
-    let mut total = 0u64;
-    let mut buffer = [0u8; 32 * 1024];
-    loop {
-        let count = reader.read(&mut buffer)?;
-        if count == 0 {
-            break;
-        }
-        total = total
-            .checked_add(count as u64)
-            .ok_or(InstallError::SizeLimit)?;
-        if total > options.max_download_bytes {
-            return Err(InstallError::SizeLimit);
-        }
-        hasher.update(&buffer[..count]);
-        archive.write_all(&buffer[..count])?;
-    }
-    if !constant_time_eq_32(&hasher.finalize(), &expected) {
-        return Err(InstallError::ChecksumMismatch);
-    }
+    write_bounded_verified(reader, options.max_download_bytes, &expected, &mut archive)?;
     archive.rewind()?;
     install_inner(archive.as_file_mut(), options)
 }
@@ -819,16 +1317,18 @@ fn install_inner(file: &mut File, options: &InstallOptions) -> Result<PathBuf, I
         run_script(&dir, &staged, script, &target)?;
     }
     if let Some(command) = &options.post_install {
-        let status = run_command(&command.program, &command.args, None).map_err(|source| {
-            InstallError::PostInstallSpawnFailed {
-                source,
-                installed: target.clone(),
-            }
-        })?;
+        let (status, stderr) =
+            run_command(&command.program, &command.args, None).map_err(|source| {
+                InstallError::PostInstallSpawnFailed {
+                    source,
+                    installed: target.clone(),
+                }
+            })?;
         if !status.success() {
             return Err(InstallError::PostInstallFailed {
                 status,
                 installed: target,
+                stderr,
             });
         }
     }
@@ -929,18 +1429,20 @@ fn run_script(
     script: &ArchiveScript,
     installed: &Path,
 ) -> Result<(), InstallError> {
-    let status = run_command(staged, &script.args, Some(dir.path())).map_err(|source| {
-        InstallError::ScriptSpawnFailed {
-            source,
-            installed: installed.to_path_buf(),
-        }
-    })?;
+    let (status, stderr) =
+        run_command(staged, &script.args, Some(dir.path())).map_err(|source| {
+            InstallError::ScriptSpawnFailed {
+                source,
+                installed: installed.to_path_buf(),
+            }
+        })?;
     if status.success() {
         Ok(())
     } else {
         Err(InstallError::ScriptFailed {
             status,
             installed: installed.to_path_buf(),
+            stderr,
         })
     }
 }
@@ -955,22 +1457,28 @@ fn run_command(
     program: impl AsRef<OsStr>,
     args: &[OsString],
     current_dir: Option<&Path>,
-) -> io::Result<ExitStatus> {
+) -> io::Result<(ExitStatus, String)> {
     const RETRIES: u32 = 20;
     let mut attempts = 0;
     loop {
-        let mut command = Command::new(program.as_ref()).args(args);
+        let mut command = Command::new(program.as_ref())
+            .args(args)
+            .stderr(Stdio::piped());
         if let Some(dir) = current_dir {
             command = command.current_dir(dir);
         }
-        match command.status().map_err(exec_err_to_io) {
+        match command.exec().map_err(exec_err_to_io) {
             Err(error)
                 if error.kind() == io::ErrorKind::ExecutableFileBusy && attempts < RETRIES =>
             {
                 attempts += 1;
                 std::thread::sleep(Duration::from_millis(10));
             }
-            result => return result,
+            Ok(output) => {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                return Ok((output.status, sanitize_stderr(&stderr)));
+            }
+            Err(error) => return Err(error),
         }
     }
 }
@@ -1233,11 +1741,21 @@ mod tests {
             "https://user@example.com/a",
             "https://:pass@example.com/a",
             "https://127.0.0.1/a",
+            "https://127.0.0.1./a",
             "https://169.254.169.254/latest",
             "https://10.0.0.1/a",
+            "https://0.0.0.0/a",
+            "https://192.0.0.1/a",
+            "https://198.18.0.1/a",
+            "https://192.88.99.1/a",
             "https://[::1]/a",
+            "https://[64:ff9b::1]/a",
+            "https://[2001:db8::1]/a",
+            "https://[2002::1]/a",
+            "https://[::ffff:127.0.0.1]/a",
             "https://localhost/a",
-            "https://sub.localhost/a",
+            "https://localhost./a",
+            "https://sub.localhost./a",
         ] {
             let url = reqwest::Url::parse(blocked).unwrap();
             assert!(!validate_https_url(&url, false), "{blocked}");
@@ -1246,6 +1764,42 @@ mod tests {
         assert!(validate_https_url(&ok, false));
         let loopback = reqwest::Url::parse("https://127.0.0.1/file").unwrap();
         assert!(validate_https_url(&loopback, true));
+        let loopback_name = reqwest::Url::parse("https://localhost./file").unwrap();
+        assert!(validate_https_url(&loopback_name, true));
+        let private = reqwest::Url::parse("https://198.18.0.1/file").unwrap();
+        assert!(!validate_https_url(&private, true));
+    }
+
+    #[test]
+    fn pinned_resolver_rejects_non_global_resolved_addresses() {
+        use super::{PinnedResolver, is_blocked_ip, validate_resolved_addresses};
+        use std::net::{IpAddr, SocketAddr};
+
+        let blocked: [IpAddr; 8] = [
+            "127.0.0.1".parse().unwrap(),
+            "0.0.0.0".parse().unwrap(),
+            "10.0.0.1".parse().unwrap(),
+            "198.18.0.1".parse().unwrap(),
+            "::1".parse().unwrap(),
+            "64:ff9b::1".parse().unwrap(),
+            "2001:db8::1".parse().unwrap(),
+            "::ffff:10.0.0.1".parse().unwrap(),
+        ];
+        for ip in blocked {
+            assert!(is_blocked_ip(ip, false), "{ip}");
+            let addresses = [SocketAddr::new(ip, 443)];
+            assert!(
+                validate_resolved_addresses(&addresses, false).is_err(),
+                "{ip}"
+            );
+        }
+        let global = [SocketAddr::new("8.8.8.8".parse().unwrap(), 443)];
+        assert!(validate_resolved_addresses(&global, false).is_ok());
+        let loopback = [SocketAddr::new("127.0.0.1".parse().unwrap(), 443)];
+        assert!(validate_resolved_addresses(&loopback, false).is_err());
+        assert!(validate_resolved_addresses(&loopback, true).is_ok());
+        assert!(PinnedResolver::new(false).resolve_now("localhost").is_err());
+        assert!(PinnedResolver::new(true).resolve_now("localhost").is_ok());
     }
 
     #[test]
