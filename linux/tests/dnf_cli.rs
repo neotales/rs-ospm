@@ -87,19 +87,20 @@ fn dnf_operations_and_queries() {
     let pkg = PackageName::new("ripgrep").unwrap();
 
     retry(|| dnf.install(&pkg)).unwrap();
-    assert_eq!(fake.args(), vec!["install", "-y", "--", "ripgrep"]);
+    assert_eq!(fake.args(), vec!["install", "-y", "ripgrep"]);
+    assert!(!fake.args().iter().any(|a| a == "--"));
 
     retry(|| dnf.update(&pkg)).unwrap();
-    assert_eq!(fake.args(), vec!["upgrade", "-y", "--", "ripgrep"]);
+    assert_eq!(fake.args(), vec!["upgrade", "-y", "ripgrep"]);
 
     retry(|| dnf.remove(&pkg)).unwrap();
-    assert_eq!(fake.args(), vec!["remove", "-y", "--", "ripgrep"]);
+    assert_eq!(fake.args(), vec!["remove", "-y", "ripgrep"]);
 
     retry(|| dnf.update_sources()).unwrap();
     assert_eq!(fake.args(), vec!["makecache"]);
 
     assert!(retry(|| dnf.is_installed(&pkg)).unwrap());
-    assert_eq!(fake.args(), vec!["list", "--installed", "--", "ripgrep"]);
+    assert_eq!(fake.args(), vec!["list", "--installed", "ripgrep"]);
     assert_eq!(
         retry(|| dnf.list("", &QueryOptions::default()))
             .unwrap()
@@ -110,10 +111,15 @@ fn dnf_operations_and_queries() {
     let hits = retry(|| dnf.search("ripgrep", &QueryOptions::default())).unwrap();
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].name, "ripgrep.x86_64");
-    assert_eq!(fake.args(), vec!["search", "--", "ripgrep"]);
+    assert_eq!(fake.args(), vec!["search", "ripgrep"]);
+    assert!(!fake.args().iter().any(|a| a == "--"));
 
     assert!(matches!(
         dnf.search("--exclude=bad", &QueryOptions::default()),
+        Err(DnfError::InvalidQuery)
+    ));
+    assert!(matches!(
+        dnf.list("-y", &QueryOptions::default()),
         Err(DnfError::InvalidQuery)
     ));
     assert!(matches!(
@@ -124,7 +130,26 @@ fn dnf_operations_and_queries() {
     let rpm = fake.dir.join("sample.rpm");
     fs::write(&rpm, b"rpm").unwrap();
     retry(|| dnf.install_file(&rpm)).unwrap();
-    assert_eq!(fake.args()[..3], ["install", "-y", "--"]);
+    assert_eq!(fake.args()[..2], ["install", "-y"]);
+    assert!(!fake.args().iter().any(|a| a == "--"));
+    assert!(fake.args()[2].starts_with('/'));
+}
+
+#[test]
+fn dnf_rejects_flag_like_list_and_search_queries_without_invoking_dnf() {
+    let fake = FakeBin::new("dnf", "", "", 0);
+    let dnf = Dnf::with_executable(fake.path());
+    for query in ["-y", "--all", "-x"] {
+        assert!(matches!(
+            dnf.search(query, &QueryOptions::default()),
+            Err(DnfError::InvalidQuery)
+        ));
+        assert!(matches!(
+            dnf.list(query, &QueryOptions::default()),
+            Err(DnfError::InvalidQuery)
+        ));
+    }
+    assert!(!fake.exe.with_extension("args").exists());
 }
 
 #[test]

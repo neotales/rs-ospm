@@ -86,26 +86,28 @@ fn yum_operations_and_queries() {
     let pkg = PackageName::new("curl").unwrap();
 
     retry(|| yum.install(&pkg)).unwrap();
-    assert_eq!(fake.args(), vec!["install", "-y", "--", "curl"]);
+    assert_eq!(fake.args(), vec!["install", "-y", "curl"]);
+    assert!(!fake.args().iter().any(|a| a == "--"));
 
     retry(|| yum.update(&pkg)).unwrap();
-    assert_eq!(fake.args(), vec!["update", "-y", "--", "curl"]);
+    assert_eq!(fake.args(), vec!["update", "-y", "curl"]);
 
     retry(|| yum.remove(&pkg)).unwrap();
-    assert_eq!(fake.args(), vec!["remove", "-y", "--", "curl"]);
+    assert_eq!(fake.args(), vec!["remove", "-y", "curl"]);
 
     retry(|| yum.update_sources()).unwrap();
     assert_eq!(fake.args(), vec!["makecache"]);
 
     assert!(retry(|| yum.is_installed(&pkg)).unwrap());
-    assert_eq!(fake.args(), vec!["list", "installed", "--", "curl"]);
+    assert_eq!(fake.args(), vec!["list", "installed", "curl"]);
     let items = retry(|| yum.list("", &QueryOptions::default())).unwrap();
     assert_eq!(items.len(), 1);
     assert_eq!(items[0].version, "7.76.1");
 
     let hits = retry(|| yum.search("curl", &QueryOptions::default())).unwrap();
     assert_eq!(hits.len(), 1);
-    assert_eq!(fake.args(), vec!["search", "--", "curl"]);
+    assert_eq!(fake.args(), vec!["search", "curl"]);
+    assert!(!fake.args().iter().any(|a| a == "--"));
     assert!(matches!(
         yum.search("curl & id", &QueryOptions::default()),
         Err(YumError::InvalidQuery)
@@ -114,6 +116,23 @@ fn yum_operations_and_queries() {
         yum.search("curl", &QueryOptions::new().with_version("7.76.1")),
         Err(YumError::UnsupportedOption(key)) if key == "version"
     ));
+}
+
+#[test]
+fn yum_rejects_flag_like_list_and_search_queries_without_invoking_yum() {
+    let fake = FakeBin::new("yum", "", "", 0);
+    let yum = Yum::with_executable(fake.path());
+    for query in ["-y", "--all", "-x"] {
+        assert!(matches!(
+            yum.search(query, &QueryOptions::default()),
+            Err(YumError::InvalidQuery)
+        ));
+        assert!(matches!(
+            yum.list(query, &QueryOptions::default()),
+            Err(YumError::InvalidQuery)
+        ));
+    }
+    assert!(!fake.exe.with_extension("args").exists());
 }
 
 #[test]

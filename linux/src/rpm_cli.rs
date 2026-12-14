@@ -82,9 +82,10 @@ pub(crate) fn run_mutating(
     if assume_yes {
         cmd = cmd.arg("-y");
     }
+    // DNF5 rejects `--` after subcommands; operands are validated to never
+    // start with `-` (PackageName validation), so no separator is needed.
     cmd = bound_status(
         cmd.args(&options.flags)
-            .arg("--")
             .args(args)
             .stdin(Stdio::inherit())
             .stdout(Stdio::inherit())
@@ -125,9 +126,10 @@ pub(crate) fn run_install_file(
     if assume_yes {
         cmd = cmd.arg("-y");
     }
+    // `canonicalize` yields an absolute path starting with `/`, so the operand
+    // can never be parsed as an option without a `--` separator.
     cmd = bound_status(
         cmd.args(&options.flags)
-            .arg("--")
             .arg(abs)
             .stdin(Stdio::inherit())
             .stdout(Stdio::inherit())
@@ -148,7 +150,8 @@ pub(crate) fn text_output(
     validate_flags(flags)?;
     let mut cmd = Command::new(executable).args(args).args(flags);
     if let Some(arg) = tail {
-        cmd = cmd.arg("--").arg(arg);
+        // Callers validate `arg` to reject leading `-`; DNF5 rejects `--`.
+        cmd = cmd.arg(arg);
     }
     let output = bound_capture(cmd.env("LC_ALL", "C").stdin(Stdio::null()))
         .output()
