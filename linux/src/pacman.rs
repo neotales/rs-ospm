@@ -18,6 +18,7 @@ type Enumerate = unsafe extern "C" fn(
 
 /// Error loading or using the pacman shim.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum Error {
     /// Shared library or symbol load failure.
     Load(libloading::Error),
@@ -78,7 +79,7 @@ impl Pacman {
         dbpath: &str,
     ) -> Result<Self, Error> {
         let shim = shim.as_ref();
-        if !shim.is_absolute() {
+        if !shim.is_absolute() || !crate::validate_native_library_path(alpm) {
             return Err(Error::InvalidInput);
         }
         let alpm = CString::new(alpm).map_err(|_| Error::InvalidInput)?;

@@ -9,9 +9,12 @@ use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::ptr::null_mut;
+use std::sync::Mutex;
 
 use libloading::Library;
 use neotales_ospm_core::{IsInstalled, List, Package, PackageName, QueryOptions};
+
+static FLATPAK_LOCK: Mutex<()> = Mutex::new(());
 
 #[repr(C)]
 struct GPtrArray {
@@ -129,6 +132,7 @@ impl Flatpak {
             Option<&str>,
         ) -> std::ops::ControlFlow<Result<(), Error>>,
     {
+        let _guard = FLATPAK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: `libflatpak` symbols resolved once per call; returned GLib handles freed via RAII.
         unsafe {
             let new_install_sym: &[u8] = match self.scope {
@@ -203,6 +207,9 @@ impl Flatpak {
 
             let arr = &*refs.ptr;
             let count = arr.len as usize;
+            if count > 0 && arr.pdata.is_null() {
+                return Err(Error::Query);
+            }
             for i in 0..count {
                 let r = *arr.pdata.add(i);
                 if r.is_null() {

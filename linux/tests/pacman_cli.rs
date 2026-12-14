@@ -45,3 +45,40 @@ fn commands_use_separate_arguments() {
     fs::remove_file(tool).unwrap();
     fs::remove_dir(dir).unwrap();
 }
+
+#[test]
+fn pacman_failures_redact_stderr_credentials() {
+    let dir = std::env::temp_dir().join(format!(
+        "ospm-pacman-redact-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir(&dir).unwrap();
+    let tool = dir.join("pacman");
+    fs::write(
+        &tool,
+        "#!/bin/sh\necho 'sync failed https://user:secret@mirror.archlinux.org/core' >&2\nexit 1\n",
+    )
+    .unwrap();
+    fs::set_permissions(&tool, fs::Permissions::from_mode(0o700)).unwrap();
+    let pacman = Pacman::with_executable(&tool);
+    let package = PackageName::new("curl").unwrap();
+    for attempt in 0..20 {
+        match pacman.install(&package) {
+            Err(PacmanError::Exit { stderr, .. }) => {
+                let text = String::from_utf8_lossy(&stderr);
+                assert!(!text.contains("secret"));
+                assert!(text.contains("[REDACTED]@mirror.archlinux.org"));
+                break;
+            }
+            Err(PacmanError::Io(error)) if error.raw_os_error() == Some(26) && attempt < 19 => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            other => panic!("expected Exit, got {other:?}"),
+        }
+    }
+    fs::remove_dir_all(dir).unwrap();
+}

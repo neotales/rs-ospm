@@ -1,7 +1,7 @@
 //! End-to-end tests with an explicitly supplied native shim.
 #![cfg(feature = "pacman-native")]
 use neotales_ospm_core::{List, QueryOptions};
-use neotales_ospm_linux::pacman::Pacman;
+use neotales_ospm_linux::pacman::{Error, Pacman};
 
 #[test]
 fn list_installed_when_configured() {
@@ -20,4 +20,45 @@ fn list_installed_when_configured() {
             .iter()
             .any(|p| p.name == "pacman" && !p.version.is_empty())
     );
+}
+
+#[test]
+fn pacman_client_rejects_relative_or_unsafe_native_library_paths() {
+    let abs_missing = std::env::temp_dir().join("nonexistent-pacman-shim-vaelget.so");
+
+    // SAFETY: Nonexistent shim path cannot execute code.
+    let nul_res = unsafe { Pacman::load(&abs_missing, "bad\0path", "/", "/var/lib/pacman/") };
+    assert!(matches!(nul_res, Err(Error::InvalidInput)));
+
+    // SAFETY: Relative shim path is rejected before loading.
+    let rel_shim =
+        unsafe { Pacman::load("relative-shim.so", "libalpm.so.16", "/", "/var/lib/pacman/") };
+    assert!(matches!(rel_shim, Err(Error::InvalidInput)));
+
+    for valid in ["libalpm.so.16", "libalpm.so", "/usr/lib/libalpm.so.16"] {
+        // SAFETY: Nonexistent shim path cannot execute code.
+        let res = unsafe { Pacman::load(&abs_missing, valid, "/", "/var/lib/pacman/") };
+        assert!(matches!(res, Err(Error::Load(_))), "{valid}: {res:?}");
+    }
+
+    for invalid in [
+        "",
+        ".",
+        "..",
+        "./evil.so",
+        "../libalpm.so.16",
+        "sub/libalpm.so.16",
+        "sub\\libalpm.so.16",
+        "evil.so",
+        "libalpm.so.16;id",
+        "libalpm.so.16 ",
+        " lib.alpm.so",
+    ] {
+        // SAFETY: Validation rejects the path before any dlopen.
+        let res = unsafe { Pacman::load(&abs_missing, invalid, "/", "/var/lib/pacman/") };
+        assert!(
+            matches!(res, Err(Error::InvalidInput)),
+            "{invalid:?}: {res:?}"
+        );
+    }
 }

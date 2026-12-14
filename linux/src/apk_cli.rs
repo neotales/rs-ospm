@@ -9,16 +9,20 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 
-use neotales_exec::{Command, Output};
+use neotales_exec::Command;
 use neotales_ospm_core::{
     ActionOptions, Install, IsInstalled, List, Package, PackageName, QueryOptions, Remove, Search,
     Update, UpdateSources,
 };
 
-use crate::{bound_capture, bound_status, exec_err_to_io, sanitize_stderr, validate_cli_flags};
+use crate::{
+    bound_capture, bound_status, check, check_capture, exec_err_to_io, reject_action_extra,
+    reject_extra, validate_flags, validate_query, validate_version_opt,
+};
 
 /// Failure while invoking `apk`.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum ApkError {
     /// Process startup or pipe error.
     Io(std::io::Error),
@@ -110,8 +114,8 @@ impl Apk {
         package: Option<&PackageName>,
         options: &ActionOptions,
     ) -> Result<(), ApkError> {
-        reject_action_extra(options)?;
-        validate_flags(&options.flags)?;
+        reject_action_extra(options, ApkError::UnsupportedOption)?;
+        validate_flags(&options.flags, || ApkError::InvalidQuery)?;
         let mut cmd = self.command().arg(verb).args(&options.flags);
         if let Some(pkg) = package {
             cmd = cmd.args(["--", pkg.as_str()]);
@@ -123,7 +127,10 @@ impl Apk {
         )
         .exec()
         .map_err(|err| ApkError::Io(exec_err_to_io(err)))?;
-        check(output)
+        check(output, |status, stderr| ApkError::CommandFailed {
+            status,
+            stderr,
+        })
     }
 }
 
@@ -175,10 +182,10 @@ impl List for Apk {
     type Error = ApkError;
 
     fn list(&self, query: &str, options: &QueryOptions) -> Result<Vec<Package>, Self::Error> {
-        reject_extra(options)?;
-        validate_query(query, true)?;
-        validate_version_opt(options.version.as_deref())?;
-        validate_flags(&options.flags)?;
+        reject_extra(options, ApkError::UnsupportedOption)?;
+        validate_query(query, true, || ApkError::InvalidQuery)?;
+        validate_version_opt(options.version.as_deref(), || ApkError::InvalidQuery)?;
+        validate_flags(&options.flags, || ApkError::InvalidQuery)?;
         let output = bound_capture(
             self.command()
                 .args(["info", "-v"])
@@ -188,7 +195,14 @@ impl List for Apk {
         )
         .output()
         .map_err(|err| ApkError::Io(exec_err_to_io(err)))?;
-        let stdout = check_capture(output)?;
+        let stdout = check_capture(
+            output,
+            |status, stderr| ApkError::CommandFailed { status, stderr },
+            |status| ApkError::CommandFailed {
+                status,
+                stderr: b"non-UTF-8 apk stdout".to_vec(),
+            },
+        )?;
         Ok(parse_apk_list(&stdout, query, options.version.as_deref()))
     }
 }
@@ -206,10 +220,10 @@ impl Search for Apk {
     type Error = ApkError;
 
     fn search(&self, query: &str, options: &QueryOptions) -> Result<Vec<Package>, Self::Error> {
-        reject_extra(options)?;
-        validate_query(query, false)?;
-        validate_version_opt(options.version.as_deref())?;
-        validate_flags(&options.flags)?;
+        reject_extra(options, ApkError::UnsupportedOption)?;
+        validate_query(query, false, || ApkError::InvalidQuery)?;
+        validate_version_opt(options.version.as_deref(), || ApkError::InvalidQuery)?;
+        validate_flags(&options.flags, || ApkError::InvalidQuery)?;
         let output = bound_capture(
             self.command()
                 .args(["search", "-v"])
@@ -220,69 +234,16 @@ impl Search for Apk {
         )
         .output()
         .map_err(|err| ApkError::Io(exec_err_to_io(err)))?;
-        let stdout = check_capture(output)?;
+        let stdout = check_capture(
+            output,
+            |status, stderr| ApkError::CommandFailed { status, stderr },
+            |status| ApkError::CommandFailed {
+                status,
+                stderr: b"non-UTF-8 apk stdout".to_vec(),
+            },
+        )?;
         Ok(parse_apk_search(&stdout, query, options.version.as_deref()))
     }
-}
-
-fn validate_flags(flags: &[String]) -> Result<(), ApkError> {
-    if !validate_cli_flags(flags)
-        || flags
-            .iter()
-            .any(|f| f.chars().any(|c| "&|<>^%!\"".contains(c)))
-    {
-        return Err(ApkError::InvalidQuery);
-    }
-    Ok(())
-}
-
-fn validate_version_opt(version: Option<&str>) -> Result<(), ApkError> {
-    if let Some(v) = version
-        && (v.trim().is_empty() || v.len() > 128 || v.chars().any(|c| c == '\0' || c.is_control()))
-    {
-        return Err(ApkError::InvalidQuery);
-    }
-    Ok(())
-}
-
-fn reject_extra(options: &QueryOptions) -> Result<(), ApkError> {
-    if let Some(key) = options.extra.keys().next() {
-        return Err(ApkError::UnsupportedOption(key.clone()));
-    }
-    Ok(())
-}
-
-fn reject_action_extra(options: &ActionOptions) -> Result<(), ApkError> {
-    if let Some(key) = options.extra.keys().next() {
-        return Err(ApkError::UnsupportedOption(key.clone()));
-    }
-    if options.version.is_some() {
-        return Err(ApkError::UnsupportedOption("version".to_owned()));
-    }
-    Ok(())
-}
-
-fn validate_query(query: &str, allow_empty: bool) -> Result<(), ApkError> {
-    if query.is_empty() {
-        return if allow_empty {
-            Ok(())
-        } else {
-            Err(ApkError::InvalidQuery)
-        };
-    }
-    if query.len() > 256
-        || query.trim().is_empty()
-        || query != query.trim()
-        || query == "."
-        || query == ".."
-        || query.starts_with('-')
-        || query
-            .chars()
-            .any(|c| c == '\0' || c.is_control() || "&|^%<>\"`;$!".contains(c))
-    {
-        return Err(ApkError::InvalidQuery);
-    }
-    Ok(())
 }
 
 fn is_apk_revision(seg: &str) -> bool {
@@ -372,28 +333,4 @@ fn parse_apk_search(stdout: &str, query: &str, wanted_ver: Option<&str>) -> Vec<
         });
     }
     pkgs
-}
-
-fn check(output: Output) -> Result<(), ApkError> {
-    if output.status.success() {
-        Ok(())
-    } else {
-        Err(ApkError::CommandFailed {
-            status: output.status,
-            stderr: sanitize_stderr(&output.stderr),
-        })
-    }
-}
-
-fn check_capture(output: Output) -> Result<String, ApkError> {
-    if !output.status.success() {
-        return Err(ApkError::CommandFailed {
-            status: output.status,
-            stderr: sanitize_stderr(&output.stderr),
-        });
-    }
-    String::from_utf8(output.stdout).map_err(|_| ApkError::CommandFailed {
-        status: output.status,
-        stderr: b"non-UTF-8 apk stdout".to_vec(),
-    })
 }

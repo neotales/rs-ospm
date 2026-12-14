@@ -9,9 +9,12 @@ use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::ptr::null;
+use std::sync::Mutex;
 
 use libloading::Library;
 use neotales_ospm_core::{IsInstalled, List, Package, PackageName, QueryOptions};
+
+static RPM_LOCK: Mutex<()> = Mutex::new(());
 
 const RPMDBI_PACKAGES: c_uint = 0;
 const RPMTAG_NAME: c_uint = 1000;
@@ -116,6 +119,7 @@ impl Rpm {
                 .map_err(Error::Load)?
         };
         if let Err(rc) = CONFIG_INIT.get_or_init(|| {
+            let _guard = RPM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             // SAFETY: Initializes global `librpm` configuration once in the process.
             let rc = unsafe { read_cfg(null(), null()) };
             if rc == 0 { Ok(()) } else { Err(rc) }
@@ -129,6 +133,7 @@ impl Rpm {
     where
         F: FnMut(&str, &str, Option<&str>) -> std::ops::ControlFlow<Result<(), Error>>,
     {
+        let _guard = RPM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: Trusted `librpm` loaded in `Rpm::load`, all pointers guarded by RAII `Drop`.
         unsafe {
             let ts_create = *self
@@ -167,7 +172,10 @@ impl Rpm {
 
             let iter_ptr = init_iter(ts.ptr, RPMDBI_PACKAGES, null(), 0);
             if iter_ptr.is_null() {
-                return Ok(());
+                // `rpmtsInitIterator` returns NULL when opening/initializing the
+                // RPM database fails (rpmts.c); an empty database still yields a
+                // live iterator whose first `rpmdbNextIterator` is null.
+                return Err(Error::Database);
             }
             let iter = DbIter {
                 ptr: iter_ptr,

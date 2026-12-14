@@ -137,6 +137,11 @@ fn aur_rejects_ssrf_and_credential_urls_and_handles_empty_foreign_exit_1() {
         "https://user:pass@aur.archlinux.org",
         "https://169.254.169.254",
         "https://10.0.0.1",
+        "https://127.0.0.1",
+        "https://localhost",
+        "https://localhost.",
+        "https://sub.localhost.",
+        "https://[::1]",
         "http://192.168.1.1",
     ] {
         assert!(matches!(
@@ -154,4 +159,35 @@ fn aur_rejects_ssrf_and_credential_urls_and_handles_empty_foreign_exit_1() {
             .unwrap()
             .is_empty()
     );
+}
+
+#[test]
+fn aur_failures_redact_stderr_credentials() {
+    let fake = FakePacman::new("");
+    fs::write(
+        fake.path(),
+        "#!/bin/sh\necho 'failed https://user:secret@aur.archlinux.org/rpc' >&2\nexit 1\n",
+    )
+    .unwrap();
+    fs::set_permissions(fake.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let aur = Aur::new().with_pacman(fake.path());
+
+    match retry(|| aur.list("", &QueryOptions::default())) {
+        Err(AurError::CommandFailed { stderr, .. }) => {
+            let text = String::from_utf8_lossy(&stderr);
+            assert!(!text.contains("secret"));
+            assert!(text.contains("[REDACTED]@aur.archlinux.org"));
+        }
+        other => panic!("expected list CommandFailed, got {other:?}"),
+    }
+
+    let pkg = PackageName::new("yay-bin").unwrap();
+    match retry(|| aur.remove(&pkg)) {
+        Err(AurError::CommandFailed { stderr, .. }) => {
+            let text = String::from_utf8_lossy(&stderr);
+            assert!(!text.contains("secret"));
+            assert!(text.contains("[REDACTED]@aur.archlinux.org"));
+        }
+        other => panic!("expected remove CommandFailed, got {other:?}"),
+    }
 }

@@ -14,10 +14,11 @@ use neotales_ospm_core::{
     Search, Update, UpdateSources,
 };
 
-use crate::{bound_capture, bound_status, exec_err_to_io, validate_cli_flags};
+use crate::{bound_capture, bound_status, exec_err_to_io, sanitize_stderr, validate_cli_flags};
 
 /// Failure while invoking the APT command-line fallback.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum PackageError {
     /// The process could not be started or read.
     Io(std::io::Error),
@@ -166,7 +167,7 @@ fn check(output: Output) -> Result<(), PackageError> {
     } else {
         Err(PackageError::CommandFailed {
             status: output.status,
-            stderr: output.stderr,
+            stderr: sanitize_stderr(&output.stderr),
         })
     }
 }
@@ -269,7 +270,7 @@ fn text_output(command: Command) -> Result<String, PackageError> {
     if !output.status.success() {
         return Err(PackageError::CommandFailed {
             status: output.status,
-            stderr: output.stderr,
+            stderr: sanitize_stderr(&output.stderr),
         });
     }
     String::from_utf8(output.stdout).map_err(|_| PackageError::InvalidOutput)

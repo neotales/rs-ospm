@@ -30,4 +30,35 @@ fn flatpak_client_rejects_nul_path_and_missing_shim() {
         )
     };
     assert!(matches!(load_res, Err(Error::Load(_))));
+
+    for valid in [
+        "libflatpak.so.0",
+        "libflatpak.so",
+        "/usr/lib64/libflatpak.so.0",
+    ] {
+        // SAFETY: Nonexistent shim path cannot execute code.
+        let res = unsafe { Flatpak::load(&abs_missing, valid, FlatpakScope::User) };
+        assert!(matches!(res, Err(Error::Load(_))), "{valid}: {res:?}");
+    }
+
+    for invalid in [
+        "",
+        ".",
+        "..",
+        "./evil.so",
+        "../libflatpak.so.0",
+        "sub/libflatpak.so.0",
+        "sub\\libflatpak.so.0",
+        "evil.so",
+        "libflatpak.so.0;rm",
+        "libflatpak.so.0 ",
+        " lib.flatpak.so",
+    ] {
+        // SAFETY: Validation rejects the path before any dlopen.
+        let res = unsafe { Flatpak::load(&abs_missing, invalid, FlatpakScope::User) };
+        assert!(
+            matches!(res, Err(Error::InvalidInput)),
+            "{invalid:?}: {res:?}"
+        );
+    }
 }

@@ -9,18 +9,22 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 
-use neotales_exec::{Command, Output};
+use neotales_exec::Command;
 use neotales_ospm_core::{
     ActionOptions, Install, IsInstalled, List, Package, PackageName, QueryOptions, Remove, Search,
     Update, UpdateSources,
 };
 
-use crate::{bound_capture, bound_status, exec_err_to_io, sanitize_stderr, validate_cli_flags};
+use crate::{
+    bound_capture, bound_status, check, check_capture, exec_err_to_io, reject_action_extra,
+    reject_extra, validate_flags, validate_query, validate_version_opt,
+};
 
 const ZYPPER_EXIT_INF_CAP_NOT_FOUND: i32 = 104;
 
 /// Failure while invoking `zypper`.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum ZypperError {
     /// Process startup or pipe error.
     Io(std::io::Error),
@@ -118,8 +122,8 @@ impl Zypper {
         package: Option<&PackageName>,
         options: &ActionOptions,
     ) -> Result<(), ZypperError> {
-        reject_action_extra(options)?;
-        validate_flags(&options.flags)?;
+        reject_action_extra(options, ZypperError::UnsupportedOption)?;
+        validate_flags(&options.flags, || ZypperError::InvalidQuery)?;
         let mut cmd = self.base_command().arg(verb).args(&options.flags);
         if let Some(pkg) = package {
             cmd = cmd.args(["--", pkg.as_str()]);
@@ -131,7 +135,10 @@ impl Zypper {
         )
         .exec()
         .map_err(|err| ZypperError::Io(exec_err_to_io(err)))?;
-        check(output)
+        check(output, |status, stderr| ZypperError::CommandFailed {
+            status,
+            stderr,
+        })
     }
 }
 
@@ -183,10 +190,10 @@ impl List for Zypper {
     type Error = ZypperError;
 
     fn list(&self, query: &str, options: &QueryOptions) -> Result<Vec<Package>, Self::Error> {
-        reject_extra(options)?;
-        validate_query(query, true)?;
-        validate_version_opt(options.version.as_deref())?;
-        validate_flags(&options.flags)?;
+        reject_extra(options, ZypperError::UnsupportedOption)?;
+        validate_query(query, true, || ZypperError::InvalidQuery)?;
+        validate_version_opt(options.version.as_deref(), || ZypperError::InvalidQuery)?;
+        validate_flags(&options.flags, || ZypperError::InvalidQuery)?;
         let output = bound_capture(
             self.base_command()
                 .args(["packages", "--installed-only"])
@@ -196,7 +203,14 @@ impl List for Zypper {
         )
         .output()
         .map_err(|err| ZypperError::Io(exec_err_to_io(err)))?;
-        let stdout = check_capture(output)?;
+        let stdout = check_capture(
+            output,
+            |status, stderr| ZypperError::CommandFailed { status, stderr },
+            |status| ZypperError::CommandFailed {
+                status,
+                stderr: b"non-UTF-8 zypper stdout".to_vec(),
+            },
+        )?;
         Ok(parse_zypper_packages(
             &stdout,
             query,
@@ -225,10 +239,10 @@ impl Search for Zypper {
     /// detailed table (`S | Name | Type | Version | Arch | Repository`, which
     /// omits the `Summary` description column) for exact version filtering.
     fn search(&self, query: &str, options: &QueryOptions) -> Result<Vec<Package>, Self::Error> {
-        reject_extra(options)?;
-        validate_query(query, false)?;
-        validate_version_opt(options.version.as_deref())?;
-        validate_flags(&options.flags)?;
+        reject_extra(options, ZypperError::UnsupportedOption)?;
+        validate_query(query, false, || ZypperError::InvalidQuery)?;
+        validate_version_opt(options.version.as_deref(), || ZypperError::InvalidQuery)?;
+        validate_flags(&options.flags, || ZypperError::InvalidQuery)?;
         let mut cmd = self.base_command().arg("search");
         if options.version.is_some() && !options.flags.iter().any(|f| f == "-s" || f == "--details")
         {
@@ -245,73 +259,20 @@ impl Search for Zypper {
         if output.status.code() == Some(ZYPPER_EXIT_INF_CAP_NOT_FOUND) {
             return Ok(Vec::new());
         }
-        let stdout = check_capture(output)?;
+        let stdout = check_capture(
+            output,
+            |status, stderr| ZypperError::CommandFailed { status, stderr },
+            |status| ZypperError::CommandFailed {
+                status,
+                stderr: b"non-UTF-8 zypper stdout".to_vec(),
+            },
+        )?;
         Ok(parse_zypper_search(
             &stdout,
             query,
             options.version.as_deref(),
         ))
     }
-}
-
-fn validate_flags(flags: &[String]) -> Result<(), ZypperError> {
-    if !validate_cli_flags(flags)
-        || flags
-            .iter()
-            .any(|f| f.chars().any(|c| "&|<>^%!\"".contains(c)))
-    {
-        return Err(ZypperError::InvalidQuery);
-    }
-    Ok(())
-}
-
-fn validate_version_opt(version: Option<&str>) -> Result<(), ZypperError> {
-    if let Some(v) = version
-        && (v.trim().is_empty() || v.len() > 128 || v.chars().any(|c| c == '\0' || c.is_control()))
-    {
-        return Err(ZypperError::InvalidQuery);
-    }
-    Ok(())
-}
-
-fn reject_extra(options: &QueryOptions) -> Result<(), ZypperError> {
-    if let Some(key) = options.extra.keys().next() {
-        return Err(ZypperError::UnsupportedOption(key.clone()));
-    }
-    Ok(())
-}
-
-fn reject_action_extra(options: &ActionOptions) -> Result<(), ZypperError> {
-    if let Some(key) = options.extra.keys().next() {
-        return Err(ZypperError::UnsupportedOption(key.clone()));
-    }
-    if options.version.is_some() {
-        return Err(ZypperError::UnsupportedOption("version".to_owned()));
-    }
-    Ok(())
-}
-
-fn validate_query(query: &str, allow_empty: bool) -> Result<(), ZypperError> {
-    if query.is_empty() {
-        return if allow_empty {
-            Ok(())
-        } else {
-            Err(ZypperError::InvalidQuery)
-        };
-    }
-    if query.len() > 256
-        || query.trim().is_empty()
-        || query != query.trim()
-        || query == "."
-        || query == ".."
-        || query.starts_with('-')
-        || query
-            .chars()
-            .any(|c| c == '\0' || c.is_control() || "&|^%<>\"`;$!".contains(c))
-    {
-        return Err(ZypperError::InvalidQuery);
-    }
-    Ok(())
 }
 
 fn is_table_chrome(cols: &[&str]) -> bool {
@@ -422,28 +383,4 @@ fn parse_zypper_search(stdout: &str, query: &str, wanted_ver: Option<&str>) -> V
         });
     }
     pkgs
-}
-
-fn check(output: Output) -> Result<(), ZypperError> {
-    if output.status.success() {
-        Ok(())
-    } else {
-        Err(ZypperError::CommandFailed {
-            status: output.status,
-            stderr: sanitize_stderr(&output.stderr),
-        })
-    }
-}
-
-fn check_capture(output: Output) -> Result<String, ZypperError> {
-    if !output.status.success() {
-        return Err(ZypperError::CommandFailed {
-            status: output.status,
-            stderr: sanitize_stderr(&output.stderr),
-        });
-    }
-    String::from_utf8(output.stdout).map_err(|_| ZypperError::CommandFailed {
-        status: output.status,
-        stderr: b"non-UTF-8 zypper stdout".to_vec(),
-    })
 }

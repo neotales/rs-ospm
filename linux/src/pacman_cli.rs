@@ -7,10 +7,11 @@ use std::process::{ExitStatus, Stdio};
 use neotales_exec::Command;
 use neotales_ospm_core::{ActionOptions, Install, PackageName, Remove};
 
-use crate::{bound_status, exec_err_to_io, validate_cli_flags};
+use crate::{bound_status, exec_err_to_io, sanitize_stderr, validate_cli_flags};
 
 /// Failure invoking pacman.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum PacmanError {
     /// Process startup or output error.
     Io(std::io::Error),
@@ -99,7 +100,7 @@ impl Pacman {
         } else {
             Err(PacmanError::Exit {
                 status: output.status,
-                stderr: output.stderr,
+                stderr: sanitize_stderr(&output.stderr),
             })
         }
     }

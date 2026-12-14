@@ -26,13 +26,19 @@ implicit `sudo` escalation. Native shim clients load `neotales-ospm-linux-shims`
 dynamically from a validated absolute library path.
 
 ```rust,no_run
-use neotales_ospm_linux::apt_cli::Apt;
-use neotales_ospm_linux::core::{List, QueryOptions};
+#[cfg(feature = "apt-cli")]
+fn main() -> Result<(), neotales_ospm_linux::apt_cli::PackageError> {
+    use neotales_ospm_linux::apt_cli::Apt;
+    use neotales_ospm_linux::core::{List, QueryOptions};
 
-let apt = Apt::new();
-let installed = apt.list("curl", &QueryOptions::default())?;
-println!("Found {} matching package(s)", installed.len());
-# Ok::<(), neotales_ospm_linux::apt_cli::PackageError>(())
+    let apt = Apt::new();
+    let installed = apt.list("curl", &QueryOptions::default())?;
+    println!("Found {} matching package(s)", installed.len());
+    Ok(())
+}
+
+#[cfg(not(feature = "apt-cli"))]
+fn main() {}
 ```
 
 ## Features ⚙️
@@ -43,6 +49,6 @@ println!("Found {} matching package(s)", installed.len());
 
 ## Licence 📄
 
-Licensed under [MIT](LICENSE.md).
+Licensed under [MIT](https://github.com/neotales/rs-ospm/blob/dev/linux/LICENSE.md).
 
 Copyright (c) 2026 [Neotales](https://github.com/neotales) and [x0craft](https://github.com/x0craft).

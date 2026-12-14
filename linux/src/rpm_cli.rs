@@ -6,7 +6,7 @@ use std::process::{ExitStatus, Stdio};
 use neotales_exec::{Command, Output};
 use neotales_ospm_core::{ActionOptions, Package, PackageName, QueryOptions};
 
-use crate::{bound_capture, bound_status, exec_err_to_io, validate_cli_flags};
+use crate::{bound_capture, bound_status, exec_err_to_io, sanitize_stderr, validate_cli_flags};
 
 pub(crate) enum RpmCliError {
     Io(std::io::Error),
@@ -84,6 +84,7 @@ pub(crate) fn run_mutating(
     }
     cmd = bound_status(
         cmd.args(&options.flags)
+            .arg("--")
             .args(args)
             .stdin(Stdio::inherit())
             .stdout(Stdio::inherit())
@@ -147,7 +148,7 @@ pub(crate) fn text_output(
     validate_flags(flags)?;
     let mut cmd = Command::new(executable).args(args).args(flags);
     if let Some(arg) = tail {
-        cmd = cmd.arg(arg);
+        cmd = cmd.arg("--").arg(arg);
     }
     let output = bound_capture(cmd.env("LC_ALL", "C").stdin(Stdio::null()))
         .output()
@@ -193,8 +194,10 @@ pub(crate) fn search_packages(
     options: &QueryOptions,
 ) -> Result<Vec<Package>, RpmCliError> {
     reject_extra(options)?;
+    if options.version.is_some() {
+        return Err(RpmCliError::UnsupportedOption("version".to_owned()));
+    }
     validate_query(query, false)?;
-    validate_version_opt(options.version.as_deref())?;
     let stdout = match text_output(executable, &["search"], &options.flags, Some(query)) {
         Ok(out) => out,
         Err(RpmCliError::CommandFailed { stderr, .. })
@@ -206,13 +209,7 @@ pub(crate) fn search_packages(
         }
         Err(e) => return Err(e),
     };
-    Ok(parse_output(
-        &stdout,
-        query,
-        options.version.as_deref(),
-        false,
-        skip_prefixes,
-    ))
+    Ok(parse_output(&stdout, query, None, false, skip_prefixes))
 }
 
 pub(crate) fn matches_package_arch(pkg_name: &str, package: &PackageName) -> bool {
@@ -272,7 +269,7 @@ fn parse_output(
             let matches_query = q_lower.is_empty()
                 || name.to_ascii_lowercase().contains(&q_lower)
                 || desc.is_some_and(|d| d.to_ascii_lowercase().contains(&q_lower));
-            if !matches_query || wanted_ver.is_some_and(|w| !w.is_empty()) {
+            if !matches_query {
                 continue;
             }
             let mut metadata = BTreeMap::new();
@@ -297,7 +294,7 @@ fn check(output: Output) -> Result<(), RpmCliError> {
     } else {
         Err(RpmCliError::CommandFailed {
             status: output.status,
-            stderr: output.stderr,
+            stderr: sanitize_stderr(&output.stderr),
         })
     }
 }
@@ -306,7 +303,7 @@ fn check_capture(output: Output) -> Result<String, RpmCliError> {
     if !output.status.success() {
         return Err(RpmCliError::CommandFailed {
             status: output.status,
-            stderr: output.stderr,
+            stderr: sanitize_stderr(&output.stderr),
         });
     }
     String::from_utf8(output.stdout).map_err(|_| RpmCliError::CommandFailed {

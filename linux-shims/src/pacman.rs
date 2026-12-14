@@ -6,9 +6,12 @@ use std::collections::BTreeMap;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::fmt;
 use std::path::Path;
+use std::sync::Mutex;
 
 use libloading::Library;
 use neotales_ospm_core::{List, Package, QueryOptions};
+
+static PACMAN_LOCK: Mutex<()> = Mutex::new(());
 
 #[repr(C)]
 struct AlpmList {
@@ -21,6 +24,7 @@ type Initialize = unsafe extern "C" fn(*const c_char, *const c_char, *mut c_int)
 type Release = unsafe extern "C" fn(*mut c_void) -> c_int;
 type GetDb = unsafe extern "C" fn(*mut c_void) -> *mut c_void;
 type GetCache = unsafe extern "C" fn(*mut c_void) -> *mut AlpmList;
+type GetErrno = unsafe extern "C" fn(*mut c_void) -> c_int;
 type GetString = unsafe extern "C" fn(*mut c_void) -> *const c_char;
 
 /// An error loading or querying libalpm.
@@ -36,6 +40,8 @@ pub enum Error {
     Initialize(i32),
     /// The local database could not be opened or contained invalid text.
     InvalidDatabase,
+    /// libalpm reported an error while querying the package cache.
+    Database,
     /// An unknown provider-specific option was supplied.
     UnsupportedOption(String),
 }
@@ -50,6 +56,7 @@ impl fmt::Display for Error {
             }
             Self::Initialize(code) => write!(f, "libalpm initialization failed: {code}"),
             Self::InvalidDatabase => f.write_str("invalid libalpm local database"),
+            Self::Database => f.write_str("libalpm package cache query failed"),
             Self::UnsupportedOption(key) => write!(f, "unsupported pacman option: {key}"),
         }
     }
@@ -82,6 +89,7 @@ impl Pacman {
         let root = CString::new(root).map_err(|_| Error::InvalidPath)?;
         let dbpath = CString::new(dbpath).map_err(|_| Error::InvalidPath)?;
         let library = crate::pin_library(library.as_ref()).map_err(Error::Load)?;
+        let _guard = PACMAN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: the caller guarantees that this library provides libalpm.
         let version = unsafe {
             let version = library
@@ -113,6 +121,7 @@ impl Pacman {
             Option<&str>,
         ) -> std::ops::ControlFlow<Result<(), Error>>,
     {
+        let _guard = PACMAN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: loading requires the caller to supply a trusted libalpm 16.
         unsafe {
             let initialize = *self
@@ -130,6 +139,10 @@ impl Pacman {
             let get_cache = *self
                 .library
                 .get::<GetCache>(b"alpm_db_get_pkgcache\0")
+                .map_err(Error::Load)?;
+            let get_errno = *self
+                .library
+                .get::<GetErrno>(b"alpm_errno\0")
                 .map_err(Error::Load)?;
             let get_name = *self
                 .library
@@ -158,6 +171,14 @@ impl Pacman {
                 return Err(Error::InvalidDatabase);
             }
             let mut node = get_cache(db);
+            if node.is_null() {
+                // A null cache is only an empty database when libalpm's errno is
+                // clear; any non-zero error code must not look like zero packages.
+                if get_errno(handle.ptr) != 0 {
+                    return Err(Error::Database);
+                }
+                return Ok(());
+            }
             let text = |p: *const c_char| -> Result<&str, Error> {
                 if p.is_null() {
                     return Err(Error::InvalidDatabase);

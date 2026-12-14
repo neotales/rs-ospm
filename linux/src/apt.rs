@@ -10,6 +10,7 @@ use neotales_ospm_core::{IsInstalled, PackageName};
 
 /// An error loading or calling the APT shim.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum AptError {
     /// The shared library or a required symbol could not be loaded.
     Load(libloading::Error),

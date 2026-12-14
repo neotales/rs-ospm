@@ -12,7 +12,7 @@ use neotales_ospm_core::{
     Update, UpdateSources,
 };
 
-use crate::{bound_capture, bound_status, exec_err_to_io, validate_cli_flags};
+use crate::{bound_capture, bound_status, exec_err_to_io, sanitize_stderr, validate_cli_flags};
 
 /// Flatpak installation target scope.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -35,6 +35,7 @@ impl FlatpakScope {
 
 /// Failure while invoking Flatpak.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum FlatpakError {
     /// Process startup or pipe error.
     Io(std::io::Error),
@@ -283,7 +284,7 @@ impl List for Flatpak {
         )?;
         Ok(parse_tab_delimited(
             &stdout,
-            query,
+            Some(query),
             options.version.as_deref(),
         ))
     }
@@ -319,9 +320,11 @@ impl Search for Flatpak {
         .output()
         .map_err(|err| FlatpakError::Io(exec_err_to_io(err)))?;
         let stdout = check_capture(output)?;
+        // AppStream search matches summaries/descriptions as well as app IDs, so
+        // preserve every upstream result and only apply exact version filtering.
         Ok(parse_tab_delimited(
             &stdout,
-            query,
+            None,
             options.version.as_deref(),
         ))
     }
@@ -363,8 +366,12 @@ fn validate_query(query: &str, allow_empty: bool) -> Result<(), FlatpakError> {
     Ok(())
 }
 
-fn parse_tab_delimited(stdout: &str, query: &str, wanted_ver: Option<&str>) -> Vec<Package> {
-    let q_lower = query.trim().to_ascii_lowercase();
+fn parse_tab_delimited(
+    stdout: &str,
+    query: Option<&str>,
+    wanted_ver: Option<&str>,
+) -> Vec<Package> {
+    let q_lower = query.map(|q| q.trim().to_ascii_lowercase());
     let mut pkgs = Vec::new();
     for line in stdout.lines() {
         let trimmed = line.trim();
@@ -380,7 +387,10 @@ fn parse_tab_delimited(stdout: &str, query: &str, wanted_ver: Option<&str>) -> V
             continue;
         }
         let version = cols.next().unwrap_or("").trim().to_owned();
-        if !q_lower.is_empty() && !name.to_ascii_lowercase().contains(&q_lower) {
+        if let Some(q_lower) = q_lower.as_deref()
+            && !q_lower.is_empty()
+            && !name.to_ascii_lowercase().contains(q_lower)
+        {
             continue;
         }
         if wanted_ver.is_some_and(|w| w != version) {
@@ -401,7 +411,7 @@ fn check(output: Output) -> Result<(), FlatpakError> {
     } else {
         Err(FlatpakError::CommandFailed {
             status: output.status,
-            stderr: output.stderr,
+            stderr: sanitize_stderr(&output.stderr),
         })
     }
 }
@@ -410,7 +420,7 @@ fn check_capture(output: Output) -> Result<String, FlatpakError> {
     if !output.status.success() {
         return Err(FlatpakError::CommandFailed {
             status: output.status,
-            stderr: output.stderr,
+            stderr: sanitize_stderr(&output.stderr),
         });
     }
     String::from_utf8(output.stdout).map_err(|_| FlatpakError::CommandFailed {

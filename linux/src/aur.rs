@@ -7,25 +7,27 @@ use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
 use std::io::Read;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use neotales_exec::Command;
 use neotales_ospm_core::{
     ActionOptions, IsInstalled, List, Package, PackageName, QueryOptions, Remove, Search,
+    is_localhost_hostname, is_non_global_ip,
 };
 use serde::Deserialize;
 
-use crate::{bound_capture, bound_status, exec_err_to_io, validate_cli_flags};
+use crate::{bound_capture, bound_status, exec_err_to_io, sanitize_stderr, validate_cli_flags};
 
 const DEFAULT_AUR_BASE_URL: &str = "https://aur.archlinux.org";
 const MAX_RPC_JSON_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Failure while querying AUR RPC v5 or invoking `pacman`.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum AurError {
     /// Process startup or socket error.
     Io(std::io::Error),
@@ -271,7 +273,7 @@ impl Remove for Aur {
         } else {
             Err(AurError::CommandFailed {
                 status: output.status,
-                stderr: output.stderr,
+                stderr: sanitize_stderr(&output.stderr),
             })
         }
     }
@@ -303,7 +305,7 @@ impl List for Aur {
             }
             return Err(AurError::CommandFailed {
                 status: output.status,
-                stderr: output.stderr,
+                stderr: sanitize_stderr(&output.stderr),
             });
         }
         let stdout = String::from_utf8(output.stdout).map_err(|_| AurError::CommandFailed {
@@ -389,6 +391,7 @@ fn shared_aur_client() -> Result<&'static reqwest::blocking::Client, AurError> {
             .connect_timeout(Duration::from_secs(30))
             .timeout(Duration::from_secs(20))
             .redirect(reqwest::redirect::Policy::none())
+            .dns_resolver(Arc::new(GlobalOnlyResolver))
             .build()
             .map_err(|e| e.without_url().to_string())
     }) {
@@ -397,41 +400,45 @@ fn shared_aur_client() -> Result<&'static reqwest::blocking::Client, AurError> {
     }
 }
 
-fn is_forbidden_non_loopback_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => is_forbidden_v4(v4),
-        IpAddr::V6(v6) => {
-            if v6.is_loopback() {
-                return false;
-            }
-            if let Some(mapped) = v6.to_ipv4_mapped() {
-                return is_forbidden_v4(mapped);
-            }
-            let segs = v6.segments();
-            v6.is_unspecified()
-                || v6.is_multicast()
-                || (segs[0] & 0xfe00) == 0xfc00
-                || (segs[0] & 0xffc0) == 0xfe80
-                || (segs[0] == 0x2001 && segs[1] == 0x0db8)
-        }
+/// DNS resolver that rejects localhost names and any resolution returning a
+/// non-global address, preventing DNS rebinding from bypassing URL validation.
+struct GlobalOnlyResolver;
+
+fn validate_resolved_addrs(addrs: &[SocketAddr]) -> Result<(), std::io::Error> {
+    if addrs.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "no addresses resolved",
+        ));
     }
+    if addrs.iter().any(|addr| is_non_global_ip(addr.ip())) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "refusing to connect to a non-global address",
+        ));
+    }
+    Ok(())
 }
 
-fn is_forbidden_v4(v4: Ipv4Addr) -> bool {
-    if v4.is_loopback() {
-        return false;
+fn resolve_globally_routable(host: &str) -> Result<Vec<SocketAddr>, std::io::Error> {
+    if is_localhost_hostname(host) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "refusing to resolve localhost hostname",
+        ));
     }
-    let o = v4.octets();
-    v4.is_private()
-        || v4.is_link_local()
-        || v4.is_broadcast()
-        || v4.is_multicast()
-        || v4.is_unspecified()
-        || (o[0] == 100 && (64..=127).contains(&o[1]))
-        || (o[0] == 192 && o[1] == 0 && o[2] == 2)
-        || (o[0] == 198 && o[1] == 51 && o[2] == 100)
-        || (o[0] == 203 && o[1] == 0 && o[2] == 113)
-        || o[0] == 0
+    let addrs: Vec<SocketAddr> = (host, 0).to_socket_addrs()?.collect();
+    validate_resolved_addrs(&addrs)?;
+    Ok(addrs)
+}
+
+impl reqwest::dns::Resolve for GlobalOnlyResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let result = resolve_globally_routable(name.as_str())
+            .map(|addrs| Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
+            .map_err(|err| Box::new(err) as Box<dyn Error + Send + Sync>);
+        Box::pin(std::future::ready(result))
+    }
 }
 
 fn valid_rpc_base_url(url: &reqwest::Url) -> bool {
@@ -447,14 +454,15 @@ fn valid_rpc_base_url(url: &reqwest::Url) -> bool {
         .unwrap_or(host);
     match url.scheme() {
         "http" => {
-            bare.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
-                || bare.eq_ignore_ascii_case("localhost")
+            is_localhost_hostname(host) || bare.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
         }
         "https" => {
-            if let Ok(ip) = bare.parse::<IpAddr>() {
-                !is_forbidden_non_loopback_ip(ip)
-            } else {
-                true
+            if is_localhost_hostname(host) {
+                return false;
+            }
+            match bare.parse::<IpAddr>() {
+                Ok(ip) => !is_non_global_ip(ip),
+                Err(_) => true,
             }
         }
         _ => false,
@@ -506,4 +514,54 @@ fn percent_encode(input: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_local_and_non_global_rpc_base_urls() {
+        for bad in [
+            "https://localhost",
+            "https://localhost.",
+            "https://sub.localhost.",
+            "https://127.0.0.1",
+            "https://[::1]",
+            "https://10.0.0.1",
+            "https://169.254.169.254",
+            "https://[::ffff:127.0.0.1]",
+        ] {
+            let url = reqwest::Url::parse(bad).unwrap();
+            assert!(!valid_rpc_base_url(&url), "{bad}");
+        }
+        for good in [
+            "https://aur.archlinux.org",
+            "http://127.0.0.1:8080",
+            "http://localhost:8080",
+            "http://[::1]:8080",
+        ] {
+            let url = reqwest::Url::parse(good).unwrap();
+            assert!(valid_rpc_base_url(&url), "{good}");
+        }
+    }
+
+    #[test]
+    fn resolver_rejects_localhost_and_non_global_addresses() {
+        assert!(resolve_globally_routable("localhost").is_err());
+        assert!(resolve_globally_routable("localhost.").is_err());
+        assert!(validate_resolved_addrs(&[]).is_err());
+        for bad in [
+            "127.0.0.1:80",
+            "10.0.0.1:443",
+            "192.168.1.1:443",
+            "169.254.169.254:80",
+            "[::1]:443",
+        ] {
+            let addr: SocketAddr = bad.parse().unwrap();
+            assert!(validate_resolved_addrs(&[addr]).is_err(), "{bad}");
+        }
+        let good: SocketAddr = "93.184.216.34:443".parse().unwrap();
+        assert!(validate_resolved_addrs(&[good]).is_ok());
+    }
 }

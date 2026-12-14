@@ -87,19 +87,19 @@ fn dnf_operations_and_queries() {
     let pkg = PackageName::new("ripgrep").unwrap();
 
     retry(|| dnf.install(&pkg)).unwrap();
-    assert_eq!(fake.args(), vec!["install", "-y", "ripgrep"]);
+    assert_eq!(fake.args(), vec!["install", "-y", "--", "ripgrep"]);
 
     retry(|| dnf.update(&pkg)).unwrap();
-    assert_eq!(fake.args(), vec!["upgrade", "-y", "ripgrep"]);
+    assert_eq!(fake.args(), vec!["upgrade", "-y", "--", "ripgrep"]);
 
     retry(|| dnf.remove(&pkg)).unwrap();
-    assert_eq!(fake.args(), vec!["remove", "-y", "ripgrep"]);
+    assert_eq!(fake.args(), vec!["remove", "-y", "--", "ripgrep"]);
 
     retry(|| dnf.update_sources()).unwrap();
     assert_eq!(fake.args(), vec!["makecache"]);
 
     assert!(retry(|| dnf.is_installed(&pkg)).unwrap());
-    assert_eq!(fake.args(), vec!["list", "--installed", "ripgrep"]);
+    assert_eq!(fake.args(), vec!["list", "--installed", "--", "ripgrep"]);
     assert_eq!(
         retry(|| dnf.list("", &QueryOptions::default()))
             .unwrap()
@@ -110,17 +110,21 @@ fn dnf_operations_and_queries() {
     let hits = retry(|| dnf.search("ripgrep", &QueryOptions::default())).unwrap();
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].name, "ripgrep.x86_64");
-    assert_eq!(fake.args(), vec!["search", "ripgrep"]);
+    assert_eq!(fake.args(), vec!["search", "--", "ripgrep"]);
 
     assert!(matches!(
         dnf.search("--exclude=bad", &QueryOptions::default()),
         Err(DnfError::InvalidQuery)
     ));
+    assert!(matches!(
+        dnf.search("ripgrep", &QueryOptions::new().with_version("14.1.0")),
+        Err(DnfError::UnsupportedOption(key)) if key == "version"
+    ));
 
     let rpm = fake.dir.join("sample.rpm");
     fs::write(&rpm, b"rpm").unwrap();
     retry(|| dnf.install_file(&rpm)).unwrap();
-    assert_eq!(fake.args()[..2], ["install", "-y"]);
+    assert_eq!(fake.args()[..3], ["install", "-y", "--"]);
 }
 
 #[test]
@@ -136,4 +140,23 @@ fn dnf_is_installed_does_not_false_match_subpackage_dot_prefix() {
     let plugin = PackageName::new("ripgrep.plugin").unwrap();
     assert!(!retry(|| dnf.is_installed(&ripgrep)).unwrap());
     assert!(retry(|| dnf.is_installed(&plugin)).unwrap());
+}
+
+#[test]
+fn dnf_failed_command_redacts_stderr_credentials() {
+    let fake = FakeBin::new(
+        "dnf",
+        "",
+        "failed to fetch https://user:secret@mirror.example.org/repo\n",
+        1,
+    );
+    let dnf = Dnf::with_executable(fake.path());
+    match retry(|| dnf.update_sources()) {
+        Err(DnfError::CommandFailed { stderr, .. }) => {
+            let text = String::from_utf8_lossy(&stderr);
+            assert!(!text.contains("secret"));
+            assert!(text.contains("[REDACTED]@mirror.example.org"));
+        }
+        other => panic!("expected CommandFailed, got {other:?}"),
+    }
 }

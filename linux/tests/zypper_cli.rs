@@ -210,4 +210,23 @@ fn zypper_rejects_unsafe_inputs_and_redacts_stderr_credentials() {
         }
         other => panic!("expected CommandFailed, got {other:?}"),
     }
+    match retry(|| zypper.update_sources()) {
+        Err(ZypperError::CommandFailed { stderr, .. }) => {
+            let text = String::from_utf8_lossy(&stderr);
+            assert!(!text.contains("secret"));
+            assert!(text.contains("[REDACTED]@download.opensuse.org"));
+        }
+        other => panic!("expected update_sources CommandFailed, got {other:?}"),
+    }
+
+    let mut unsupported = QueryOptions::default();
+    unsupported.extra.insert("custom".into(), Box::new(1_u32));
+    assert!(matches!(
+        zypper.list("", &unsupported),
+        Err(ZypperError::UnsupportedOption(_))
+    ));
+    assert!(matches!(
+        zypper.search("curl", &unsupported),
+        Err(ZypperError::UnsupportedOption(_))
+    ));
 }

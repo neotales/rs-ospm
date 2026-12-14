@@ -13,9 +13,11 @@ use neotales_ospm_core::{
 };
 
 use crate::rpm_cli::{self, RpmCliError};
+use crate::sanitize_stderr;
 
 /// Failure while invoking DNF.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum DnfError {
     /// Process startup or pipe error.
     Io(std::io::Error),
@@ -106,7 +108,10 @@ impl From<RpmCliError> for DnfError {
             RpmCliError::Io(e) => Self::Io(e),
             RpmCliError::InvalidQuery => Self::InvalidQuery,
             RpmCliError::UnsupportedOption(k) => Self::UnsupportedOption(k),
-            RpmCliError::CommandFailed { status, stderr } => Self::CommandFailed { status, stderr },
+            RpmCliError::CommandFailed { status, stderr } => Self::CommandFailed {
+                status,
+                stderr: sanitize_stderr(&stderr),
+            },
         }
     }
 }

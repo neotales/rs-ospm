@@ -20,7 +20,11 @@ mod native {
     ///
     /// # Safety
     /// `name` must be a valid, NUL-terminated string for the call's duration.
-    /// Concurrent accesses to libapt-pkg are serialized internally.
+    ///
+    /// Calls made through this shim are serialized by a shim-local mutex, but
+    /// that lock does not coordinate with other libapt-pkg users in the same
+    /// process (another shim copy or statically linked libapt-pkg). Callers
+    /// must still serialize all process-wide libapt-pkg access themselves.
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn neotales_ospm_apt_is_installed(name: *const c_char) -> i32 {
         if name.is_null() {
@@ -34,6 +38,9 @@ mod native {
         let _guard = APT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         catch_unwind(AssertUnwindSafe(|| {
             let mut cache = apt_pkg_native::Cache::get_singleton();
+            // Reload the lazy singleton so package mutations after process
+            // startup are reflected instead of serving a stale snapshot.
+            cache.reload();
             let (name, arch) = name
                 .split_once(':')
                 .map_or((name, None), |(n, a)| (n, Some(a)));

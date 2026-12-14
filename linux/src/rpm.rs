@@ -12,6 +12,7 @@ type Enumerate = unsafe extern "C" fn(*const c_char, Option<Callback>, *mut c_vo
 
 /// Error loading or querying the RPM shim.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum Error {
     /// Shared library or symbol load failure.
     Load(libloading::Error),
@@ -69,7 +70,7 @@ impl Rpm {
     /// Loading shared libraries can execute arbitrary initialization code.
     pub unsafe fn load(shim: impl AsRef<Path>, librpm: &str) -> Result<Self, Error> {
         let shim = shim.as_ref();
-        if !shim.is_absolute() {
+        if !shim.is_absolute() || !crate::validate_native_library_path(librpm) {
             return Err(Error::InvalidInput);
         }
         let librpm = CString::new(librpm).map_err(|_| Error::InvalidInput)?;

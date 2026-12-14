@@ -161,4 +161,56 @@ fn apk_rejects_unsafe_inputs_and_redacts_stderr_credentials() {
         }
         other => panic!("expected CommandFailed, got {other:?}"),
     }
+    match retry(|| apk.update_sources()) {
+        Err(ApkError::CommandFailed { stderr, .. }) => {
+            let text = String::from_utf8_lossy(&stderr);
+            assert!(!text.contains("secret"));
+            assert!(text.contains("[REDACTED]@dl-cdn.alpinelinux.org"));
+        }
+        other => panic!("expected update_sources CommandFailed, got {other:?}"),
+    }
+}
+
+#[test]
+fn apk_version_query_extra_rejection_and_installed_matching() {
+    let fake = FakeBin::new(
+        "curl-8.9.1-r0\ncurl-8.8.0-r0\ncurl-extra-1.0-r0\nlibcurl-8.9.1-r0\n",
+        "",
+        0,
+    );
+    let apk = Apk::with_executable(fake.path());
+
+    let versioned =
+        retry(|| apk.list("curl", &QueryOptions::new().with_version("8.8.0-r0"))).unwrap();
+    assert_eq!(versioned.len(), 1);
+    assert_eq!(versioned[0].name, "curl");
+    assert_eq!(versioned[0].version, "8.8.0-r0");
+
+    let search_fake = FakeBin::new(
+        "curl-8.9.1-r0 - URL retrieval utility and library\ncurl-8.8.0-r0 - Older release\n",
+        "",
+        0,
+    );
+    let apk_search = Apk::with_executable(search_fake.path());
+    let hits =
+        retry(|| apk_search.search("curl", &QueryOptions::new().with_version("8.9.1-r0"))).unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].version, "8.9.1-r0");
+
+    let mut unsupported = QueryOptions::default();
+    unsupported.extra.insert("custom".into(), Box::new(1_u32));
+    assert!(matches!(
+        apk.list("", &unsupported),
+        Err(ApkError::UnsupportedOption(_))
+    ));
+    assert!(matches!(
+        apk.search("curl", &unsupported),
+        Err(ApkError::UnsupportedOption(_))
+    ));
+
+    let prefix_fake = FakeBin::new("curl-extra-1.0-r0\nlibcurl-8.9.1-r0\n", "", 0);
+    let apk_prefix = Apk::with_executable(prefix_fake.path());
+    let curl = PackageName::new("curl").unwrap();
+    assert!(!retry(|| apk_prefix.is_installed(&curl)).unwrap());
+    assert!(retry(|| apk_prefix.is_installed(&PackageName::new("libcurl").unwrap())).unwrap());
 }

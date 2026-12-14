@@ -18,4 +18,32 @@ fn rpm_client_rejects_nul_path_and_missing_shim() {
     // SAFETY: Nonexistent path cannot execute code.
     let load_res = unsafe { Rpm::load(&abs_missing, "/usr/lib64/librpm.so.10") };
     assert!(matches!(load_res, Err(Error::Load(_))));
+
+    // A bare soname is allowed; an absolute native library path is allowed.
+    for valid in ["librpm.so.10", "librpm.so", "/usr/lib64/librpm.so.10"] {
+        // SAFETY: Nonexistent shim path cannot execute code.
+        let res = unsafe { Rpm::load(&abs_missing, valid) };
+        assert!(matches!(res, Err(Error::Load(_))), "{valid}: {res:?}");
+    }
+
+    for invalid in [
+        "",
+        ".",
+        "..",
+        "./evil.so",
+        "../librpm.so.10",
+        "sub/librpm.so.10",
+        "sub\\librpm.so.10",
+        "evil.so",
+        "librpm.so.10;rm",
+        "librpm.so.10 ",
+        " lib.rpm.so",
+    ] {
+        // SAFETY: Validation rejects the path before any dlopen.
+        let res = unsafe { Rpm::load(&abs_missing, invalid) };
+        assert!(
+            matches!(res, Err(Error::InvalidInput)),
+            "{invalid:?}: {res:?}"
+        );
+    }
 }

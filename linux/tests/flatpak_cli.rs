@@ -22,6 +22,10 @@ struct FakeBin {
 
 impl FakeBin {
     fn new(stdout: &str) -> Self {
+        Self::new_with(stdout, "", 0)
+    }
+
+    fn new_with(stdout: &str, stderr: &str, code: i32) -> Self {
         let dir = std::env::temp_dir().join(format!(
             "ospm-fp-{}-{}-{}",
             std::process::id(),
@@ -33,10 +37,13 @@ impl FakeBin {
         ));
         fs::create_dir_all(&dir).unwrap();
         let exe = dir.join("flatpak");
-        let script = "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$0.args\"\ncat \"$0.stdout\"\nexit 0\n";
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$0.args\"\ncat \"$0.stdout\"\ncat \"$0.stderr\" >&2\nexit {code}\n"
+        );
         fs::write(&exe, script).unwrap();
         fs::set_permissions(&exe, fs::Permissions::from_mode(0o700)).unwrap();
         fs::write(dir.join("flatpak.stdout"), stdout).unwrap();
+        fs::write(dir.join("flatpak.stderr"), stderr).unwrap();
         Self { dir, exe }
     }
 
@@ -133,4 +140,46 @@ fn flatpak_scope_validation_and_ops() {
     );
     let hits = retry(|| fp.search("firefox", &QueryOptions::default())).unwrap();
     assert_eq!(hits[0].name, "org.mozilla.firefox");
+}
+
+#[test]
+fn flatpak_search_preserves_appstream_matches_while_list_filters_ids() {
+    let fake = FakeBin::new("org.gnome.Calculator\t46.0\norg.mozilla.firefox\t132.0\n");
+    let fp = Flatpak::with_executable(fake.path());
+
+    let listed = retry(|| fp.list("firefox", &QueryOptions::default())).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].name, "org.mozilla.firefox");
+
+    // Upstream AppStream search may return app IDs that do not contain the query
+    // string because it matched a summary/description; keep those results.
+    let hits = retry(|| fp.search("math", &QueryOptions::default())).unwrap();
+    assert_eq!(hits.len(), 2);
+    assert_eq!(
+        fake.args(),
+        vec!["search", "--columns=application,version", "--", "math"]
+    );
+
+    let versioned = retry(|| fp.search("math", &QueryOptions::new().with_version("46.0"))).unwrap();
+    assert_eq!(versioned.len(), 1);
+    assert_eq!(versioned[0].name, "org.gnome.Calculator");
+    assert_eq!(versioned[0].version, "46.0");
+}
+
+#[test]
+fn flatpak_command_failures_redact_stderr_credentials() {
+    let fake = FakeBin::new_with(
+        "",
+        "fetching https://user:secret@dl.flathub.org/repo failed\n",
+        1,
+    );
+    let fp = Flatpak::with_executable(fake.path());
+    match retry(|| fp.update_sources()) {
+        Err(FlatpakError::CommandFailed { stderr, .. }) => {
+            let text = String::from_utf8_lossy(&stderr);
+            assert!(!text.contains("secret"));
+            assert!(text.contains("[REDACTED]@dl.flathub.org"));
+        }
+        other => panic!("expected CommandFailed, got {other:?}"),
+    }
 }

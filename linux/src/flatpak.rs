@@ -22,6 +22,7 @@ pub enum FlatpakScope {
 
 /// Error loading or querying the Flatpak shim.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum Error {
     /// Shared library or symbol load failure.
     Load(libloading::Error),
@@ -86,7 +87,7 @@ impl Flatpak {
         scope: FlatpakScope,
     ) -> Result<Self, Error> {
         let shim = shim.as_ref();
-        if !shim.is_absolute() {
+        if !shim.is_absolute() || !crate::validate_native_library_path(libflatpak) {
             return Err(Error::InvalidInput);
         }
         let libflatpak = CString::new(libflatpak).map_err(|_| Error::InvalidInput)?;

@@ -267,3 +267,70 @@ fn action_options_pass_flags_before_double_dash_and_fire_logger() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[cfg(unix)]
+#[test]
+fn apt_command_and_query_failures_redact_stderr_credentials() {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let dir = std::env::temp_dir().join(format!(
+        "ospm-apt-redact-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir(&dir).unwrap();
+    let script = dir.join("apt-get");
+    fs::write(
+        &script,
+        "#!/bin/sh\necho 'failed https://user:secret@archive.example.org/ubuntu' >&2\nexit 1\n",
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+    let apt = Apt::with_executable(&script);
+    let package = PackageName::new("curl").unwrap();
+
+    for attempt in 0..20 {
+        match apt.install(&package) {
+            Err(PackageError::CommandFailed { stderr, .. }) => {
+                let text = String::from_utf8_lossy(&stderr);
+                assert!(!text.contains("secret"));
+                assert!(text.contains("[REDACTED]@archive.example.org"));
+                break;
+            }
+            Err(PackageError::Io(error)) if error.raw_os_error() == Some(26) && attempt < 19 => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            other => panic!("expected CommandFailed, got {other:?}"),
+        }
+    }
+
+    let tool = dir.join("dpkg-query");
+    fs::write(
+        &tool,
+        "#!/bin/sh\necho 'query failed https://user:secret@archive.example.org/ubuntu' >&2\nexit 1\n",
+    )
+    .unwrap();
+    fs::set_permissions(&tool, fs::Permissions::from_mode(0o700)).unwrap();
+    let manager = Apt::with_executable(&script).with_tools(&tool, &tool, &tool);
+    for attempt in 0..20 {
+        match manager.list("", &QueryOptions::default()) {
+            Err(PackageError::CommandFailed { stderr, .. }) => {
+                let text = String::from_utf8_lossy(&stderr);
+                assert!(!text.contains("secret"));
+                assert!(text.contains("[REDACTED]@archive.example.org"));
+                break;
+            }
+            Err(PackageError::Io(error)) if error.raw_os_error() == Some(26) && attempt < 19 => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            other => panic!("expected CommandFailed, got {other:?}"),
+        }
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}

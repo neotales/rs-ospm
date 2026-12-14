@@ -45,6 +45,45 @@ pub mod zypper_cli;
     feature = "pacman-native",
     feature = "rpm-native"
 ))]
+/// Returns `true` when `name` is an absolute native library path or a strict
+/// bare soname (`lib*.so` with optional numeric version suffixes).
+///
+/// Relative paths, path separators, `..` components, control characters, and
+/// names outside the bare soname pattern are rejected.
+pub(crate) fn validate_native_library_path(name: &str) -> bool {
+    if name.is_empty() || name.len() > 4096 || name.chars().any(|c| c == '\0' || c.is_control()) {
+        return false;
+    }
+    if std::path::Path::new(name).is_absolute() {
+        return true;
+    }
+    if name.contains('/') || name.contains('\\') || name.contains("..") {
+        return false;
+    }
+    let mut parts = name.split('.');
+    let Some(stem) = parts.next() else {
+        return false;
+    };
+    if stem.len() <= 3
+        || !stem.starts_with("lib")
+        || !stem
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'+'))
+    {
+        return false;
+    }
+    if parts.next() != Some("so") {
+        return false;
+    }
+    parts.all(|segment| !segment.is_empty() && segment.bytes().all(|b| b.is_ascii_digit()))
+}
+
+#[cfg(any(
+    feature = "apt-native",
+    feature = "flatpak-native",
+    feature = "pacman-native",
+    feature = "rpm-native"
+))]
 pub(crate) fn pin_library(
     path: &std::path::Path,
 ) -> Result<&'static libloading::Library, libloading::Error> {
@@ -77,19 +116,6 @@ pub(crate) fn pin_library(
     feature = "zypper-cli"
 ))]
 pub(crate) const MAX_CLI_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
-
-#[cfg(any(
-    feature = "apk-cli",
-    feature = "apt-cli",
-    feature = "aur",
-    feature = "dnf-cli",
-    feature = "flatpak-cli",
-    feature = "pacman-cli",
-    feature = "yum-cli",
-    feature = "zypper-cli"
-))]
-#[allow(dead_code)]
-pub(crate) const MAX_CLI_STDERR_BYTES: usize = 64 * 1024;
 
 #[cfg(any(
     feature = "apk-cli",
@@ -154,7 +180,7 @@ pub(crate) fn validate_cli_flags(flags: &[String]) -> bool {
     })
 }
 
-/// Cap stderr size and strip embedded URL userinfo credentials (`scheme://user:pass@host`).
+/// Sanitize captured stderr bytes with the shared core redactor and size cap.
 #[cfg(any(
     feature = "apk-cli",
     feature = "apt-cli",
@@ -165,55 +191,124 @@ pub(crate) fn validate_cli_flags(flags: &[String]) -> bool {
     feature = "yum-cli",
     feature = "zypper-cli"
 ))]
-#[allow(dead_code)]
 pub(crate) fn sanitize_stderr(stderr: &[u8]) -> Vec<u8> {
-    let text = String::from_utf8_lossy(stderr);
-    let redacted = redact_url_credentials(&text);
-    let bytes = redacted.as_bytes();
-    if bytes.len() <= MAX_CLI_STDERR_BYTES {
-        return bytes.to_vec();
-    }
-    let mut end = MAX_CLI_STDERR_BYTES;
-    while end > 0 && !redacted.is_char_boundary(end) {
-        end -= 1;
-    }
-    bytes[..end].to_vec()
+    neotales_ospm_core::sanitize_stderr(&String::from_utf8_lossy(stderr)).into_bytes()
 }
 
-#[cfg(any(
-    feature = "apk-cli",
-    feature = "apt-cli",
-    feature = "aur",
-    feature = "dnf-cli",
-    feature = "flatpak-cli",
-    feature = "pacman-cli",
-    feature = "yum-cli",
-    feature = "zypper-cli"
-))]
-#[allow(dead_code)]
-fn redact_url_credentials(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut rest = input;
-    while let Some(scheme_pos) = rest.find("://") {
-        let authority_start = scheme_pos + 3;
-        out.push_str(&rest[..authority_start]);
-        rest = &rest[authority_start..];
-        let authority_end = rest
-            .find(|ch: char| {
-                ch.is_whitespace() || matches!(ch, '/' | '?' | '#' | '"' | '\'' | '<' | '>')
-            })
-            .unwrap_or(rest.len());
-        let authority = &rest[..authority_end];
-        if let Some(at_pos) = authority.rfind('@') {
-            out.push_str("[REDACTED]@");
-            out.push_str(&authority[at_pos + 1..]);
-        } else {
-            out.push_str(authority);
-        }
-        rest = &rest[authority_end..];
+#[cfg(any(feature = "apk-cli", feature = "zypper-cli"))]
+const BACKEND_FORBIDDEN_FLAG_CHARS: &str = "&|<>^%!\"";
+
+/// Reject empty, untrimmed, control-containing, or shell-metacharacter flags.
+#[cfg(any(feature = "apk-cli", feature = "zypper-cli"))]
+pub(crate) fn validate_flags<E>(
+    flags: &[String],
+    invalid_identifier: impl FnOnce() -> E,
+) -> Result<(), E> {
+    if !validate_cli_flags(flags)
+        || flags.iter().any(|flag| {
+            flag.chars()
+                .any(|c| BACKEND_FORBIDDEN_FLAG_CHARS.contains(c))
+        })
+    {
+        return Err(invalid_identifier());
     }
-    out.push_str(rest);
-    out
+    Ok(())
+}
+
+/// Validate an optional exact version filter string.
+#[cfg(any(feature = "apk-cli", feature = "zypper-cli"))]
+pub(crate) fn validate_version_opt<E>(
+    version: Option<&str>,
+    invalid_identifier: impl FnOnce() -> E,
+) -> Result<(), E> {
+    if let Some(v) = version
+        && (v.trim().is_empty() || v.len() > 128 || v.chars().any(|c| c == '\0' || c.is_control()))
+    {
+        return Err(invalid_identifier());
+    }
+    Ok(())
+}
+
+/// Reject unknown `QueryOptions::extra` keys.
+#[cfg(any(feature = "apk-cli", feature = "zypper-cli"))]
+pub(crate) fn reject_extra<E>(
+    options: &neotales_ospm_core::QueryOptions,
+    unsupported: impl FnOnce(String) -> E,
+) -> Result<(), E> {
+    if let Some(key) = options.extra.keys().next() {
+        return Err(unsupported(key.clone()));
+    }
+    Ok(())
+}
+
+/// Reject unknown `ActionOptions::extra` keys and unsupported action versions.
+#[cfg(any(feature = "apk-cli", feature = "zypper-cli"))]
+pub(crate) fn reject_action_extra<E>(
+    options: &neotales_ospm_core::ActionOptions,
+    unsupported: impl FnOnce(String) -> E,
+) -> Result<(), E> {
+    if let Some(key) = options.extra.keys().next() {
+        return Err(unsupported(key.clone()));
+    }
+    if options.version.is_some() {
+        return Err(unsupported("version".to_owned()));
+    }
+    Ok(())
+}
+
+/// Validate a package query against length, trimming, flag-like, and shell metacharacters.
+#[cfg(any(feature = "apk-cli", feature = "zypper-cli"))]
+pub(crate) fn validate_query<E>(
+    query: &str,
+    allow_empty: bool,
+    invalid_identifier: impl FnOnce() -> E,
+) -> Result<(), E> {
+    if query.is_empty() {
+        return if allow_empty {
+            Ok(())
+        } else {
+            Err(invalid_identifier())
+        };
+    }
+    if query.len() > 256
+        || query.trim().is_empty()
+        || query != query.trim()
+        || query == "."
+        || query == ".."
+        || query.starts_with('-')
+        || query
+            .chars()
+            .any(|c| c == '\0' || c.is_control() || "&|^%<>\"`;$!".contains(c))
+    {
+        return Err(invalid_identifier());
+    }
+    Ok(())
+}
+
+/// Check a status-only command result, sanitizing stderr on failure.
+#[cfg(any(feature = "apk-cli", feature = "zypper-cli"))]
+pub(crate) fn check<E>(
+    output: neotales_exec::Output,
+    failed: impl FnOnce(std::process::ExitStatus, Vec<u8>) -> E,
+) -> Result<(), E> {
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(failed(output.status, sanitize_stderr(&output.stderr)))
+    }
+}
+
+/// Check a captured-output command result, sanitizing stderr and validating UTF-8 stdout.
+#[cfg(any(feature = "apk-cli", feature = "zypper-cli"))]
+pub(crate) fn check_capture<E>(
+    output: neotales_exec::Output,
+    failed: impl FnOnce(std::process::ExitStatus, Vec<u8>) -> E,
+    invalid_utf8: impl FnOnce(std::process::ExitStatus) -> E,
+) -> Result<String, E> {
+    if !output.status.success() {
+        return Err(failed(output.status, sanitize_stderr(&output.stderr)));
+    }
+    String::from_utf8(output.stdout).map_err(|_| invalid_utf8(output.status))
 }
 
 #[cfg(any(
@@ -232,5 +327,55 @@ pub(crate) fn exec_err_to_io(err: neotales_exec::Error) -> std::io::Error {
             source
         }
         other => std::io::Error::other(other),
+    }
+}
+
+#[cfg(all(
+    test,
+    any(
+        feature = "apt-native",
+        feature = "flatpak-native",
+        feature = "pacman-native",
+        feature = "rpm-native"
+    )
+))]
+mod tests {
+    use super::validate_native_library_path;
+
+    #[test]
+    fn validates_absolute_and_bare_soname_native_library_paths() {
+        for valid in [
+            "/usr/lib64/librpm.so.10",
+            "/usr/lib/libalpm.so.16",
+            "/usr/lib/x86_64-linux-gnu/libflatpak.so.0",
+            "librpm.so.10",
+            "libalpm.so.16",
+            "libflatpak.so.0",
+            "libfoo.so",
+            "libstdc++.so.6",
+            "libfoo-bar_baz.so.1.2",
+        ] {
+            assert!(validate_native_library_path(valid), "{valid:?}");
+        }
+        for invalid in [
+            "",
+            ".",
+            "..",
+            "./evil.so",
+            "../librpm.so.10",
+            "sub/libfoo.so",
+            "sub\\libfoo.so",
+            "lib..so",
+            "evil.so",
+            "lib.so",
+            "libfoo.dll",
+            "librpm.so.",
+            "librpm.so.beta",
+            "librpm.so.10;rm",
+            "librpm.so.10 ",
+            "libfoo bar.so",
+        ] {
+            assert!(!validate_native_library_path(invalid), "{invalid:?}");
+        }
     }
 }
