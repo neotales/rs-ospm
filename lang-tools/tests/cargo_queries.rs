@@ -25,10 +25,7 @@ fn pairs(packages: &[Package]) -> Vec<(&str, &str)> {
 }
 
 fn options_with_version(version: &str) -> QueryOptions {
-    QueryOptions {
-        version: Some(version.to_owned()),
-        ..QueryOptions::default()
-    }
+    QueryOptions::new().with_version(version)
 }
 
 #[test]

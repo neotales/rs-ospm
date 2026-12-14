@@ -162,10 +162,7 @@ esac
     assert_eq!(found.len(), 1);
     assert_eq!((&*found[0].name, &*found[0].version), ("curl", "1:8.0-1"));
     assert_eq!(found[0].metadata["architecture"], "amd64");
-    let options = QueryOptions {
-        version: Some("1:7.0-1".into()),
-        ..Default::default()
-    };
+    let options = QueryOptions::new().with_version("1:7.0-1");
     assert_eq!(
         manager.search("curl", &options).unwrap()[0].version,
         "1:7.0-1"
@@ -213,10 +210,7 @@ fn real_apt_read_operations_when_configured() {
         .unwrap()
         .version
         .clone();
-    let versioned = QueryOptions {
-        version: Some(version.clone()),
-        ..Default::default()
-    };
+    let versioned = QueryOptions::new().with_version(version.clone());
     assert!(
         manager
             .search("^bash$", &versioned)
