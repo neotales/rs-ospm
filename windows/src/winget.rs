@@ -270,8 +270,8 @@ mod win {
         /// `clsid` selects which registered out-of-process COM server is
         /// activated with `CLSCTX_LOCAL_SERVER` under the caller's token. This
         /// method performs no allowlist check, so a caller must pass only
-        /// trusted Microsoft WinGet CLSIDs (such as [`CLSID_PACKAGE_MANAGER`] or
-        /// [`CLSID_PACKAGE_MANAGER_PREVIEW`]); an arbitrary CLSID activates the
+        /// trusted Microsoft WinGet CLSIDs (such as [`super::CLSID_PACKAGE_MANAGER`] or
+        /// [`super::CLSID_PACKAGE_MANAGER_PREVIEW`]); an arbitrary CLSID activates the
         /// server registered for it.
         pub fn connect_with_clsid(clsid: Guid) -> Result<Self, WingetComError> {
             let ole32 = load_system_dll("ole32.dll")?;
