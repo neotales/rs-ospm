@@ -1,7 +1,7 @@
 [package]
 name = "neotales-ospm-archives"
 description = "Feature-gated MIT crate for verified archive extraction, release selection, GitHub, GitLab, and Aqua recipes"
-version = "0.0.0-alpha.2"
+version = "0.1.0"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT"

@@ -178,6 +178,7 @@ jobs:
           - { package: neotales-ospm-unix, name: no-default-features, args: "--no-default-features" }
           - { package: neotales-ospm-unix, name: brew, args: "--features brew" }
           - { package: neotales-ospm-unix, name: macports-cli, args: "--features macports-cli" }
+          - { package: neotales-ospm-unix, name: freebsd-pkg, args: "--features freebsd-pkg" }
           - { package: neotales-ospm-unix, name: freebsd-ports, args: "--features freebsd-ports" }
           - { package: neotales-ospm-unix, name: pkgin, args: "--features pkgin" }
           - { package: neotales-ospm-lang-tools, name: default, args: "" }

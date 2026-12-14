@@ -18,12 +18,12 @@ members = [
 # so one v* tag always resolves one tree; external dependencies are declared
 # once here so the members cannot drift apart.
 [workspace.dependencies]
-neotales-ospm-core = { path = "core", version = "=0.0.0-alpha.2" }
-neotales-ospm-linux = { path = "linux", version = "=0.0.0-alpha.2" }
-neotales-ospm-windows = { path = "windows", version = "=0.0.0-alpha.2" }
-neotales-ospm-unix = { path = "unix", version = "=0.0.0-alpha.2" }
-neotales-ospm-lang-tools = { path = "lang-tools", version = "=0.0.0-alpha.2" }
-neotales-ospm-archives = { path = "archives", version = "=0.0.0-alpha.2" }
+neotales-ospm-core = { path = "core", version = "=0.1.0" }
+neotales-ospm-linux = { path = "linux", version = "=0.1.0" }
+neotales-ospm-windows = { path = "windows", version = "=0.1.0" }
+neotales-ospm-unix = { path = "unix", version = "=0.1.0" }
+neotales-ospm-lang-tools = { path = "lang-tools", version = "=0.1.0" }
+neotales-ospm-archives = { path = "archives", version = "=0.1.0" }
 
 bzip2 = { version = "0.6" }
 flate2 = { version = "1" }

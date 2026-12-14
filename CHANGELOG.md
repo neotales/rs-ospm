@@ -8,7 +8,9 @@ and the project follows Semantic Versioning.
 
 ## [Unreleased]
 
-Changes gathered for the `0.1.0` graduation release:
+## [0.1.0] - 2026-12-14
+
+First graduation release of the eight lockstep publishable crates.
 
 ### Added
 
@@ -22,18 +24,27 @@ Changes gathered for the `0.1.0` graduation release:
   and `tools/package-preflight.vts`, replacing inline Python in every workflow.
 - Isolated feature-matrix CI/release checks covering default and
   `--no-default-features` builds for every crate, `archives` subsets, facade
-  domains, and Linux shim features.
+  domains, Linux shim features, and the `freebsd-pkg` backend.
 - Tagged dependency audit job and sparse-index checksum verification in
   `release.yml`; manual dispatch runs checks only and never publishes.
 - `AGENTS.md` and this `CHANGELOG.md`.
+- DNS-pinned SSRF protection for outbound downloads: HTTPS-only fetching with
+  DNS resolution pinned to reject non-global IPs and localhost, plus shared
+  IANA non-global IP/localhost helpers in `neotales-ospm-core`.
+- Verified raw HTTPS binary installation (`install_https_binary` /
+  `HttpsArchiveRecipe`) in `neotales-ospm-archives`.
+- `freebsd-pkg` backend in `neotales-ospm-unix` for the FreeBSD binary `pkg`
+  lifecycle.
+- Shared `sanitize_stderr` helper in `neotales-ospm-core`.
 
 ### Changed
 
-- Upgraded `neotales-exec` from `0.0.0-alpha.3` to `0.1` across the archives,
+- Graduated `neotales-exec` from `0.0.0-alpha.3` to `0.1` across the archives,
   Linux, Windows, Unix, and language-tool crates.
 - Made `neotales-exec` optional in `neotales-ospm-unix`, enabled only by
-  individual backend features (`brew`, `macports-cli`, `freebsd-ports`,
-  `pkgin`), so `--no-default-features` has no `neotales-exec` dependency.
+  individual backend features (`brew`, `macports-cli`, `freebsd-pkg`,
+  `freebsd-ports`, `pkgin`), so `--no-default-features` has no `neotales-exec`
+  dependency.
 - Upgraded `testcontainers` to `=0.29.2`, removing `astral-tokio-tar`
   (`RUSTSEC-2026-0440`); removed all advisory ignores from `deny.toml` and
   `audit.yml`.
@@ -47,11 +58,15 @@ Changes gathered for the `0.1.0` graduation release:
   allowances from `deny.toml`.
 - Standardized `NEOTALES_OSPM_E2E` and `NEOTALES_OSPM_HOST_E2E` opt-in checks
   to require the value `1`.
+- Marked option structs `#[non_exhaustive]` to freeze the public API surface for
+  semver compatibility.
+- Hardened `neotales-ospm-linux-shims` and Linux dynamic clients: FFI mutex and
+  error handling, database error propagation, `dlopen` checks, AUR DNS pinning,
+  Flatpak and DNF queries, and stderr sanitization.
+- Fixed Windows installer handling: WinInstaller staging, Inno Setup exit code 8,
+  CLSID updates, WinGet parser fixes, and Scoop fixes.
+- Fixed `Pkgin`, `MacPorts`, `NodeRuntime`, `Cabal`, and `Mix` backend behaviour.
+- Hardened VaelJS CI and release workflows.
 
-## [0.1.0] - pending
-
-Final `0.1.0` release section. The `Unreleased` entries above move here when the
-lockstep version bump is applied; dates and issue references are filled in by
-the release run.
-
-[Unreleased]: https://github.com/neotales/rs-ospm/compare/v0.0.0-alpha.2...HEAD
+[Unreleased]: https://github.com/neotales/rs-ospm/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/neotales/rs-ospm/compare/v0.0.0-alpha.2...v0.1.0

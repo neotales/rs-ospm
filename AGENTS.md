@@ -80,7 +80,7 @@ cargo deny --locked check
 cargo audit --deny yanked
 cargo metadata --no-deps --format-version 1 > metadata.json
 vjs .github/scripts/check-msrv.vts
-TAG=v0.0.0-alpha.2 vjs .github/scripts/check-release-tag.vts
+TAG=v0.1.0 vjs .github/scripts/check-release-tag.vts
 vjs .github/scripts/package-order.vts
 vjs .github/scripts/check-action-pins.vts
 ```

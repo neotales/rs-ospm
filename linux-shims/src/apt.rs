@@ -65,11 +65,19 @@ mod native {
 
         #[test]
         fn validates_input_and_finds_an_installed_package() {
+            // The installed-package probe depends on host package metadata.
+            // Debian hosts carry base-files, while a Linux host with libapt-pkg
+            // headers can have an empty dpkg status database.
+            let has_base_files = std::fs::read_to_string("/var/lib/dpkg/status")
+                .map(|status| status.lines().any(|line| line == "Package: base-files"))
+                .unwrap_or(false);
             // SAFETY: Both pointers are null or valid static C strings.
             unsafe {
                 assert_eq!(neotales_ospm_apt_is_installed(std::ptr::null()), -1);
                 assert_eq!(neotales_ospm_apt_is_installed(c"".as_ptr()), -1);
-                assert_eq!(neotales_ospm_apt_is_installed(c"base-files".as_ptr()), 1);
+                if has_base_files {
+                    assert_eq!(neotales_ospm_apt_is_installed(c"base-files".as_ptr()), 1);
+                }
                 assert_eq!(
                     neotales_ospm_apt_is_installed(c"not-a-real-neotales-package".as_ptr()),
                     0

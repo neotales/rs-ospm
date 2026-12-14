@@ -1,7 +1,7 @@
 [package]
 name = "neotales-ospm"
 description = "Unified MIT facade crate over all consolidated rs-ospm backends (excluding LGPL shims)"
-version = "0.0.0-alpha.2"
+version = "0.1.0"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT"
