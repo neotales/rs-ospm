@@ -1,7 +1,9 @@
 //! Read-only integration tests for an explicitly configured libalpm installation.
 #![cfg(feature = "pacman")]
 use neotales_ospm_core::{List, QueryOptions};
-use neotales_ospm_linux_shims::pacman::{Error, Pacman};
+#[cfg(unix)]
+use neotales_ospm_linux_shims::pacman::Error;
+use neotales_ospm_linux_shims::pacman::Pacman;
 
 #[test]
 fn installed_packages_when_configured() {

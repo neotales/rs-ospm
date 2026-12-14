@@ -3,10 +3,11 @@
 #![cfg(feature = "rpm")]
 use std::ptr::{null, null_mut};
 
+#[cfg(unix)]
 use neotales_ospm_core::{List, QueryOptions};
-use neotales_ospm_linux_shims::rpm::{
-    Error, Rpm, neotales_ospm_rpm_abi_version, neotales_ospm_rpm_list,
-};
+#[cfg(unix)]
+use neotales_ospm_linux_shims::rpm::Error;
+use neotales_ospm_linux_shims::rpm::{Rpm, neotales_ospm_rpm_abi_version, neotales_ospm_rpm_list};
 
 #[test]
 fn rpm_shim_abi_version_and_null_guards() {
