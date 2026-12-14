@@ -78,13 +78,13 @@ fn chocolatey_v2_operations_and_pipe_parsing() {
     let pkg = PackageName::new("ripgrep").unwrap();
 
     retry(|| choco.install(&pkg)).unwrap();
-    assert_eq!(fake.args(), vec!["install", "ripgrep", "-y"]);
+    assert_eq!(fake.args(), vec!["install", "-y", "--", "ripgrep"]);
 
     retry(|| choco.update(&pkg)).unwrap();
-    assert_eq!(fake.args(), vec!["upgrade", "ripgrep", "-y"]);
+    assert_eq!(fake.args(), vec!["upgrade", "-y", "--", "ripgrep"]);
 
     retry(|| choco.remove(&pkg)).unwrap();
-    assert_eq!(fake.args(), vec!["uninstall", "ripgrep", "-y"]);
+    assert_eq!(fake.args(), vec!["uninstall", "-y", "--", "ripgrep"]);
 
     let listed = retry(|| choco.list("", &QueryOptions::default())).unwrap();
     assert_eq!(fake.args(), vec!["list", "-r"]);
@@ -93,6 +93,15 @@ fn chocolatey_v2_operations_and_pipe_parsing() {
     assert_eq!(listed[0].version, "14.1.0");
 
     assert!(retry(|| choco.is_installed(&pkg)).unwrap());
+    assert_eq!(fake.args(), vec!["list", "-r", "--", "ripgrep"]);
     let hits = retry(|| choco.search("ripgrep", &QueryOptions::default())).unwrap();
+    assert_eq!(fake.args(), vec!["search", "-r", "--", "ripgrep"]);
     assert_eq!(hits.len(), 1);
+
+    for query in ["ripgrep(x)", "ripgrep;calc", "ripgrep'x", "/scope"] {
+        assert!(matches!(
+            choco.search(query, &QueryOptions::default()),
+            Err(ChocolateyError::InvalidQuery)
+        ));
+    }
 }

@@ -66,7 +66,7 @@ fn install_passes_one_versioned_argument() {
     install_with_retry(&go, &command).unwrap();
 
     let arguments = fs::read_to_string(executable.with_extension("args")).unwrap();
-    assert_eq!(arguments, "install\nexample.com/tool/cmd/tool@v1.2.3\n");
+    assert_eq!(arguments, "install\n--\nexample.com/tool/cmd/tool@v1.2.3\n");
 }
 
 #[test]
@@ -82,6 +82,7 @@ fn failure_reports_status_and_captured_stderr() {
             assert_eq!(stderr, b"cannot build\n");
         }
         GoError::Io(error) => panic!("unexpected I/O error: {error}"),
+        other => panic!("unexpected error: {other:?}"),
     }
 }
 

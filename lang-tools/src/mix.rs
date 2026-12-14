@@ -15,6 +15,7 @@ use crate::{
 };
 
 /// Failure while invoking `mix escript`.
+#[non_exhaustive]
 #[derive(Debug)]
 pub enum MixError {
     /// Process startup or pipe error.
@@ -130,17 +131,15 @@ impl Install for MixEscript {
         validate_cli_flags_str(&options.flags).map_err(|msg| {
             MixError::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, msg))
         })?;
-        let mut cmd = self
-            .command()
-            .args(["escript.install", "hex", package.as_str()]);
+        let mut cmd = self.command().args(["escript.install", "hex"]);
+        if self.force {
+            cmd = cmd.arg("--force");
+        }
+        cmd = cmd.args(&options.flags).arg("--").arg(package.as_str());
         if let Some(version) = &options.version {
             validate_version(version)?;
             cmd = cmd.arg(version);
         }
-        if self.force {
-            cmd = cmd.arg("--force");
-        }
-        cmd = cmd.args(&options.flags);
         check(bound_status(cmd).map_err(MixError::Io)?)
     }
 }
@@ -162,11 +161,11 @@ impl Remove for MixEscript {
         validate_cli_flags_str(&options.flags).map_err(|msg| {
             MixError::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, msg))
         })?;
-        let mut cmd = self.command().args(["escript.uninstall", package.as_str()]);
+        let mut cmd = self.command().arg("escript.uninstall");
         if self.force {
             cmd = cmd.arg("--force");
         }
-        cmd = cmd.args(&options.flags);
+        cmd = cmd.args(&options.flags).arg("--").arg(package.as_str());
         check(bound_status(cmd).map_err(MixError::Io)?)
     }
 }
@@ -177,6 +176,9 @@ impl List for MixEscript {
     fn list(&self, query: &str, options: &QueryOptions) -> Result<Vec<Package>, Self::Error> {
         if let Some(key) = options.extra.keys().next() {
             return Err(MixError::UnsupportedOption(key.clone()));
+        }
+        if options.version.is_some() {
+            return Err(MixError::UnsupportedOption("version".into()));
         }
         validate_query(query, true)?;
         validate_cli_flags_str(&options.flags).map_err(|msg| {

@@ -89,6 +89,8 @@ fn macports_operations_and_queries() {
     assert_eq!(fake.args(), vec!["uninstall", "--", "ripgrep"]);
 
     retry(|| mp.update_sources()).unwrap();
+    assert_eq!(fake.args(), vec!["sync"]);
+    retry(|| mp.selfupdate()).unwrap();
     assert_eq!(fake.args(), vec!["selfupdate"]);
 
     let listed = retry(|| mp.list("", &QueryOptions::default())).unwrap();

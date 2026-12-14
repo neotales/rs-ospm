@@ -17,6 +17,7 @@ use crate::{
 };
 
 /// Failure while invoking Haskell `cabal`.
+#[non_exhaustive]
 #[derive(Debug)]
 pub enum CabalError {
     /// Process startup or directory read error.
@@ -150,7 +151,7 @@ impl Cabal {
         if self.overwrite_always {
             cmd = cmd.arg("--overwrite-policy=always");
         }
-        cmd = cmd.args(&options.flags).arg(spec);
+        cmd = cmd.args(&options.flags).arg("--").arg(spec);
         check(bound_status(cmd).map_err(CabalError::Io)?)
     }
 }
@@ -207,6 +208,7 @@ impl Search for Cabal {
             self.command()
                 .args(["list", "--simple-output"])
                 .args(&options.flags)
+                .arg("--")
                 .arg(query)
                 .env("LC_ALL", "C"),
         )
@@ -220,10 +222,19 @@ impl List for Cabal {
     type Error = CabalError;
 
     /// Lists installed binaries inside [`install_dir`](Cabal::install_dir) (or returns empty if unset/missing).
+    ///
+    /// `QueryOptions::version` is unsupported because the installed binary
+    /// listing carries no version metadata.
     fn list(&self, query: &str, options: &QueryOptions) -> Result<Vec<Package>, Self::Error> {
         if let Some(key) = options.extra.keys().next() {
             return Err(CabalError::UnsupportedOption(key.clone()));
         }
+        if options.version.is_some() {
+            return Err(CabalError::UnsupportedOption("version".into()));
+        }
+        validate_cli_flags_str(&options.flags).map_err(|msg| {
+            CabalError::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, msg))
+        })?;
         validate_query(query, true)?;
         let Some(dir) = &self.install_dir else {
             return Ok(Vec::new());

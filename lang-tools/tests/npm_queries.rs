@@ -352,7 +352,7 @@ fn search_parses_results_and_descriptions() {
         found[0].metadata.get("description").map(String::as_str),
         Some("Report JavaScript patterns")
     );
-    assert_eq!(fake.args(), vec!["search", "--json", "eslint"]);
+    assert_eq!(fake.args(), vec!["search", "--json", "--", "eslint"]);
 }
 
 #[test]
@@ -377,7 +377,7 @@ fn search_passes_a_validated_limit() {
     with_npm_retry(|| npm.search("eslint", &options)).unwrap();
     assert_eq!(
         fake.args(),
-        vec!["search", "--json", "--searchlimit=25", "eslint"]
+        vec!["search", "--json", "--searchlimit=25", "--", "eslint"]
     );
 }
 

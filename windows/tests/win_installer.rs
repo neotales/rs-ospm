@@ -118,10 +118,20 @@ fn plans_standard_and_portable_installers() {
     ));
 
     // Uninstall helpers
+    let product_code = "{12345678-1234-1234-1234-123456789ABC}";
     assert_eq!(
-        plan_uninstall_msi("{1234}", None, None).unwrap().args[..3],
-        ["/x", "{1234}", "/qn"]
+        plan_uninstall_msi(product_code, None, None).unwrap().args[..3],
+        ["/x", product_code, "/qn"]
     );
+    for invalid in ["/x", "-x", "{1234}", "not-a-guid", "setup.exe", ""] {
+        assert!(
+            matches!(
+                plan_uninstall_msi(invalid, None, None),
+                Err(Error::Invalid(_))
+            ),
+            "accepted invalid uninstall target {invalid:?}"
+        );
+    }
     assert_eq!(
         plan_uninstall_wix_burn(&exe_path, None).unwrap().args,
         vec!["/uninstall", "/quiet", "/norestart"]
@@ -166,10 +176,14 @@ fn classifies_windows_installer_exit_codes() {
         classify_exit_code(InstallerKind::Msi, 1638, &[], &[], vec![]),
         Err(Error::AnotherVersionInstalled)
     ));
-    assert_eq!(
-        classify_exit_code(InstallerKind::InnoSetup, 8, &[], &[], vec![]).unwrap(),
-        ExitOutcome::RebootRequired
-    );
+    match classify_exit_code(InstallerKind::InnoSetup, 8, &[], &[], vec![]) {
+        Err(Error::FatalInstallError {
+            code: 8, detail, ..
+        }) => {
+            assert!(detail.contains("restart"), "detail was {detail:?}");
+        }
+        other => panic!("expected FatalInstallError for Inno exit 8, got {other:?}"),
+    }
     assert!(matches!(
         classify_exit_code(InstallerKind::InnoSetup, 2, &[], &[], vec![]),
         Err(Error::UserCancelled(2))
@@ -270,12 +284,20 @@ fn extracts_msix_and_squirrel_nupkg_portably_with_sha256_and_zip_slip_guards() {
 
 #[cfg(unix)]
 #[test]
-fn executes_mock_installer_binary_and_interprets_reboot_exit_code() {
+fn executes_staged_installer_copy_and_classifies_inno_restart_code_as_error() {
     use std::os::unix::fs::PermissionsExt;
 
     let dir = tempfile::tempdir().unwrap();
+    let seen = dir.path().join("seen-path");
     let script = dir.path().join("inno-mock.exe");
-    fs::write(&script, "#!/bin/sh\necho \"$@\" > \"$0.args\"\nexit 8\n").unwrap();
+    fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nprintf '%s' \"$0\" > \"{}\"\nexit 8\n",
+            seen.display()
+        ),
+    )
+    .unwrap();
     fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
 
     let sha = sha256_hex(&fs::read(&script).unwrap());
@@ -284,10 +306,112 @@ fn executes_mock_installer_binary_and_interprets_reboot_exit_code() {
     let req = InstallRequest::new(InstallerKind::InnoSetup)
         .with_mode(InstallMode::Portable(PortableConfig::new(&target)));
 
-    let outcome = installer.install_local(&script, &sha, &req).unwrap();
-    assert_eq!(outcome.exit_code, 8);
-    assert_eq!(outcome.exit_outcome, ExitOutcome::RebootRequired);
-    assert!(outcome.mode_portable);
+    let error = installer.install_local(&script, &sha, &req).unwrap_err();
+    match error {
+        Error::FatalInstallError { code: 8, .. } => {}
+        other => panic!("expected FatalInstallError(8), got {other:?}"),
+    }
+    let executed = fs::read_to_string(&seen).unwrap();
+    assert_ne!(executed, script.to_string_lossy());
+    assert!(executed.ends_with(".exe"), "staged path was {executed}");
+
+    let ok_script = dir.path().join("ok-mock.exe");
+    fs::write(
+        &ok_script,
+        format!(
+            "#!/bin/sh\nprintf '%s' \"$0\" > \"{}\"\nexit 0\n",
+            seen.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&ok_script, fs::Permissions::from_mode(0o755)).unwrap();
+    let ok_sha = sha256_hex(&fs::read(&ok_script).unwrap());
+    let outcome = installer.install_local(&ok_script, &ok_sha, &req).unwrap();
+    assert_eq!(outcome.exit_code, 0);
+    assert_eq!(outcome.exit_outcome, ExitOutcome::Success);
+    let staged_executed = fs::read_to_string(&seen).unwrap();
+    assert_ne!(staged_executed, ok_script.to_string_lossy());
+}
+
+#[test]
+fn install_local_rejects_relative_paths_before_verification() {
+    let installer = WinInstaller::offline();
+    let req = InstallRequest::new(InstallerKind::Msi);
+    let error = installer
+        .install_local(Path::new("relative.msi"), &"0".repeat(64), &req)
+        .unwrap_err();
+    assert!(matches!(error, Error::Invalid(_)));
+}
+
+#[test]
+fn portable_extraction_rejects_empty_and_unsupported_layout_archives() {
+    let dir = tempfile::tempdir().unwrap();
+    let installer = WinInstaller::offline();
+
+    let empty = dir.path().join("empty.msix");
+    {
+        let f = fs::File::create(&empty).unwrap();
+        let zw = ZipWriter::new(f);
+        zw.finish().unwrap();
+    }
+    let empty_sha = sha256_hex(&fs::read(&empty).unwrap());
+    let empty_req = InstallRequest::new(InstallerKind::Msix).with_mode(InstallMode::Portable(
+        PortableConfig::new(dir.path().join("empty-out")),
+    ));
+    assert!(matches!(
+        installer.install_local(&empty, &empty_sha, &empty_req),
+        Err(Error::Zip(_))
+    ));
+
+    let unsupported = dir.path().join("layout.nupkg");
+    {
+        let f = fs::File::create(&unsupported).unwrap();
+        let mut zw = ZipWriter::new(f);
+        zw.start_file("bin/tool.exe", SimpleFileOptions::default())
+            .unwrap();
+        zw.write_all(b"payload").unwrap();
+        zw.finish().unwrap();
+    }
+    let unsupported_sha = sha256_hex(&fs::read(&unsupported).unwrap());
+    let unsupported_req = InstallRequest::new(InstallerKind::Squirrel).with_mode(
+        InstallMode::Portable(PortableConfig::new(dir.path().join("layout-out"))),
+    );
+    assert!(matches!(
+        installer.install_local(&unsupported, &unsupported_sha, &unsupported_req),
+        Err(Error::Zip(_))
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn portable_extraction_rejects_symlink_directory_traversal() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().unwrap();
+    let outside = dir.path().join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    let target = dir.path().join("target");
+    fs::create_dir_all(&target).unwrap();
+    symlink(&outside, target.join("link")).unwrap();
+
+    let archive = dir.path().join("evil.msix");
+    {
+        let f = fs::File::create(&archive).unwrap();
+        let mut zw = ZipWriter::new(f);
+        zw.start_file("link/escape.txt", SimpleFileOptions::default())
+            .unwrap();
+        zw.write_all(b"escaped").unwrap();
+        zw.finish().unwrap();
+    }
+    let sha = sha256_hex(&fs::read(&archive).unwrap());
+    let req = InstallRequest::new(InstallerKind::Msix)
+        .with_mode(InstallMode::Portable(PortableConfig::new(&target)));
+    let installer = WinInstaller::offline();
+    assert!(matches!(
+        installer.install_local(&archive, &sha, &req),
+        Err(Error::Zip(_))
+    ));
+    assert!(!outside.join("escape.txt").exists());
 }
 
 #[test]

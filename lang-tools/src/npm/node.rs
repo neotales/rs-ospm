@@ -4,11 +4,12 @@ use std::error::Error;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
+use std::time::Duration;
 
 use neotales_exec::{Command, OutputStream};
 
 use super::MAX_STREAM_BYTES;
-use crate::exec_err_to_io;
+use crate::{CLI_TIMEOUT, exec_err_to_io, sanitize_stderr};
 
 /// A Node.js runtime invoked as an external process.
 ///
@@ -18,6 +19,7 @@ use crate::exec_err_to_io;
 #[derive(Clone, Debug)]
 pub struct NodeRuntime {
     executable: PathBuf,
+    timeout: Duration,
 }
 
 impl Default for NodeRuntime {
@@ -39,7 +41,15 @@ impl NodeRuntime {
     pub fn with_executable(executable: impl Into<PathBuf>) -> Self {
         Self {
             executable: executable.into(),
+            timeout: CLI_TIMEOUT,
         }
+    }
+
+    /// Overrides the timeout used for [`NodeRuntime::version`] (default
+    /// 300 seconds).
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
     }
 
     /// The configured executable; a relative path is resolved when spawned.
@@ -60,8 +70,10 @@ impl NodeRuntime {
     /// The output must start with `v` and contain only ASCII letters, digits,
     /// dots, hyphens, and plus signs, which covers release and prerelease
     /// versions. The returned string keeps the `v`, for example `v26.12.0`.
-    /// The process receives no interactive standard input, and both streams are
-    /// captured with the same per-stream limit as npm commands.
+    /// The process receives no interactive standard input, both streams are
+    /// captured with the same per-stream limit as npm commands, and the command
+    /// is bounded by the shared execution timeout (or [`Self::with_timeout`]).
+    /// Error stderr is redacted through the shared stderr sanitizer.
     pub fn version(&self) -> Result<String, NodeError> {
         let output = self
             .command()
@@ -69,6 +81,7 @@ impl NodeRuntime {
             .stdin(Stdio::null())
             .max_output_bytes(MAX_STREAM_BYTES)
             .fail_on_output_limit(true)
+            .timeout(self.timeout)
             .output()
             .map_err(|error| match error {
                 neotales_exec::Error::OutputTooLarge { stream, limit, .. } => {
@@ -85,7 +98,7 @@ impl NodeRuntime {
         if !output.status.success() {
             return Err(NodeError::Exit {
                 status: output.status,
-                stderr: output.stderr,
+                stderr: sanitize_stderr(&output.stderr),
             });
         }
         let text = std::str::from_utf8(&output.stdout).map_err(|_| NodeError::InvalidOutput)?;
@@ -106,6 +119,7 @@ impl NodeRuntime {
 }
 
 /// Failure invoking the Node runtime.
+#[non_exhaustive]
 #[derive(Debug)]
 pub enum NodeError {
     /// The process could not be started or its output could not be read.

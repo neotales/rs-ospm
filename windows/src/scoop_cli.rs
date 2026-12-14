@@ -8,10 +8,13 @@ use std::process::{ExitStatus, Stdio};
 use neotales_exec::{Command, Output};
 use neotales_ospm_core::{
     ActionOptions, Install, IsInstalled, List, Package, PackageName, QueryOptions, Remove, Search,
-    Update, UpdateSources,
+    Update, UpdateSources, sanitize_stderr,
 };
 
-use crate::{bound_capture, bound_status, exec_err_to_io, validate_cli_flags};
+use crate::{
+    bound_capture, bound_status, exec_err_to_io, is_windows_cmd_metachar, validate_cli_flags,
+    validate_cli_query,
+};
 
 /// Scoop installation scope.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -24,6 +27,7 @@ pub enum ScoopScope {
 }
 
 /// Failure while invoking Scoop.
+#[non_exhaustive]
 #[derive(Debug)]
 pub enum ScoopError {
     /// Process startup or pipe error.
@@ -85,9 +89,16 @@ impl Default for Scoop {
 }
 
 impl Scoop {
-    /// Uses `scoop` from `PATH`.
+    /// Uses `scoop.cmd` on Windows and `scoop` elsewhere from `PATH`.
     pub fn new() -> Self {
-        Self::with_executable("scoop")
+        #[cfg(windows)]
+        {
+            Self::with_executable("scoop.cmd")
+        }
+        #[cfg(not(windows))]
+        {
+            Self::with_executable("scoop")
+        }
     }
 
     /// Uses an explicit `scoop` executable path.
@@ -142,6 +153,7 @@ impl Scoop {
         }
         cmd = bound_status(
             cmd.args(&options.flags)
+                .arg("--")
                 .arg(spec)
                 .stdin(Stdio::inherit())
                 .stdout(Stdio::inherit())
@@ -153,9 +165,8 @@ impl Scoop {
         )
     }
 
-    fn text_output(&self, args: &[&str], flags: &[String]) -> Result<String, ScoopError> {
-        validate_flags(flags)?;
-        let output = bound_capture(self.command().args(args).args(flags).stdin(Stdio::null()))
+    fn capture_output(&self, command: Command) -> Result<String, ScoopError> {
+        let output = bound_capture(command.stdin(Stdio::null()))
             .output()
             .map_err(|err| ScoopError::Io(exec_err_to_io(err)))?;
         check_capture(output)
@@ -230,11 +241,12 @@ impl List for Scoop {
         if let Some(ver) = &options.version {
             validate_version(ver)?;
         }
-        let mut args = vec!["list"];
+        validate_flags(&options.flags)?;
+        let mut cmd = self.command().arg("list").args(&options.flags);
         if !query.is_empty() {
-            args.push(query);
+            cmd = cmd.arg("--").arg(query);
         }
-        let stdout = self.text_output(&args, &options.flags)?;
+        let stdout = self.capture_output(cmd)?;
         Ok(parse_whitespace_table(
             &stdout,
             query,
@@ -264,7 +276,14 @@ impl Search for Scoop {
         if let Some(ver) = &options.version {
             validate_version(ver)?;
         }
-        let stdout = self.text_output(&["search", query], &options.flags)?;
+        validate_flags(&options.flags)?;
+        let stdout = self.capture_output(
+            self.command()
+                .args(["search"])
+                .args(&options.flags)
+                .arg("--")
+                .arg(query),
+        )?;
         Ok(parse_whitespace_table(
             &stdout,
             query,
@@ -283,8 +302,12 @@ fn validate_flags(flags: &[String]) -> Result<(), ScoopError> {
 
 fn validate_version(version: &str) -> Result<(), ScoopError> {
     if version.trim().is_empty()
+        || version != version.trim()
         || version.len() > 128
-        || version.starts_with('-')
+        || version.starts_with(['-', '/'])
+        || version
+            .chars()
+            .any(|c| c.is_control() || is_windows_cmd_metachar(c))
         || !version
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'+'))
@@ -316,12 +339,7 @@ fn validate_query(query: &str, allow_empty: bool) -> Result<(), ScoopError> {
             Err(ScoopError::InvalidQuery)
         };
     }
-    if query.len() > 256
-        || query.starts_with('-')
-        || query
-            .chars()
-            .any(|c| c == '\0' || c.is_control() || "&|^%<>\"`;$!".contains(c))
-    {
+    if !validate_cli_query(query) {
         return Err(ScoopError::InvalidQuery);
     }
     Ok(())
@@ -384,7 +402,7 @@ fn check(output: Output) -> Result<(), ScoopError> {
     } else {
         Err(ScoopError::CommandFailed {
             status: output.status,
-            stderr: output.stderr,
+            stderr: sanitize_stderr(&String::from_utf8_lossy(&output.stderr)).into_bytes(),
         })
     }
 }
@@ -393,7 +411,7 @@ fn check_capture(output: Output) -> Result<String, ScoopError> {
     if !output.status.success() {
         return Err(ScoopError::CommandFailed {
             status: output.status,
-            stderr: output.stderr,
+            stderr: sanitize_stderr(&String::from_utf8_lossy(&output.stderr)).into_bytes(),
         });
     }
     String::from_utf8(output.stdout).map_err(|_| ScoopError::CommandFailed {

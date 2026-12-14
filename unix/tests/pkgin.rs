@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use neotales_ospm_core::{
-    ActionOptions, Install, IsInstalled, List, PackageName, QueryOptions, Remove, Search, Update,
+    ActionOptions, Install, IsInstalled, List, PackageName, QueryOptions, Remove, Search,
     UpdateSources,
 };
 use neotales_ospm_unix::pkgin::{Pkgin, PkginError};
@@ -89,8 +89,8 @@ fn pkgin_operations_assume_yes_flags_and_queries() {
     retry(|| pkgin.install(&pkg)).unwrap();
     assert_eq!(fake.args(), vec!["install", "ripgrep"]);
 
-    retry(|| pkgin.update(&pkg)).unwrap();
-    assert_eq!(fake.args(), vec!["upgrade", "ripgrep"]);
+    retry(|| pkgin.upgrade_all()).unwrap();
+    assert_eq!(fake.args(), vec!["upgrade"]);
 
     retry(|| pkgin.full_upgrade()).unwrap();
     assert_eq!(fake.args(), vec!["full-upgrade"]);
@@ -112,8 +112,8 @@ fn pkgin_operations_assume_yes_flags_and_queries() {
     retry(|| pkgin_yes.install_with_options(&pkg, &ActionOptions::new().with_flag("-n"))).unwrap();
     assert_eq!(fake.args(), vec!["-y", "-n", "install", "ripgrep"]);
 
-    retry(|| pkgin_yes.update(&pkg)).unwrap();
-    assert_eq!(fake.args(), vec!["-y", "upgrade", "ripgrep"]);
+    retry(|| pkgin_yes.upgrade_all()).unwrap();
+    assert_eq!(fake.args(), vec!["-y", "upgrade"]);
 
     retry(|| pkgin_yes.full_upgrade()).unwrap();
     assert_eq!(fake.args(), vec!["-y", "full-upgrade"]);
@@ -220,4 +220,38 @@ fn pkgin_rejects_unsafe_inputs_and_redacts_stderr_credentials() {
         }
         other => panic!("expected CommandFailed, got {other:?}"),
     }
+}
+
+#[test]
+fn pkgin_version_filter_and_extra_option_rejection() {
+    let fake = FakeBin::new(
+        "ripgrep-14.1.0       Fast line-oriented search tool\n\
+         git-2.45.0           Distributed version control\n",
+        "",
+        0,
+    );
+    let pkgin = Pkgin::with_executable(fake.path());
+
+    let matched = retry(|| pkgin.list("", &QueryOptions::new().with_version("14.1.0"))).unwrap();
+    assert_eq!(matched.len(), 1);
+    assert_eq!(matched[0].name, "ripgrep");
+
+    let none = retry(|| pkgin.list("", &QueryOptions::new().with_version("9.9.9"))).unwrap();
+    assert!(none.is_empty());
+
+    let rejected = QueryOptions::new().with_extra("unknown", Box::new(true));
+    assert!(matches!(
+        pkgin.list("", &rejected),
+        Err(PkginError::UnsupportedOption(key)) if key == "unknown"
+    ));
+    assert!(matches!(
+        pkgin.search("ripgrep", &rejected),
+        Err(PkginError::UnsupportedOption(key)) if key == "unknown"
+    ));
+    let action = ActionOptions::new().with_extra("unknown", Box::new(true));
+    let pkg = PackageName::new("ripgrep").unwrap();
+    assert!(matches!(
+        pkgin.install_with_options(&pkg, &action),
+        Err(PkginError::UnsupportedOption(key)) if key == "unknown"
+    ));
 }

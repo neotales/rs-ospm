@@ -17,6 +17,7 @@ use crate::{bound_capture, bound_status, sanitize_stderr, validate_cli_flags_str
 
 /// Failure while invoking Cargo.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum CargoError {
     /// The process could not be started or its output could not be read.
     Io(std::io::Error),

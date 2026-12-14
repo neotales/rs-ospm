@@ -50,7 +50,7 @@ impl ComposerPackage {
         }
         if let Some(c) = constraint
             && (c.is_empty()
-                || c.chars().any(|ch| "&|^%<>\"`;$!".contains(ch) && ch != '^')
+                || c.chars().any(|ch| "&|<>%!\"`;$!,(){}'*?".contains(ch))
                 || !windows_argument_is_safe(c))
         {
             return Err(InvalidComposerPackage);
@@ -93,6 +93,7 @@ impl fmt::Display for InvalidComposerPackage {
 impl Error for InvalidComposerPackage {}
 
 /// Failure while invoking `composer`.
+#[non_exhaustive]
 #[derive(Debug)]
 pub enum ComposerError {
     /// Process startup or pipe error.
@@ -336,6 +337,7 @@ impl Composer {
                 .arg("global")
                 .args(prefix)
                 .args(&flags)
+                .arg("--")
                 .arg(target)
                 .env("COMPOSER_NO_INTERACTION", "1"),
         )
@@ -358,7 +360,7 @@ fn validate_query(query: &str) -> Result<(), ComposerError> {
         || !windows_argument_is_safe(query)
         || query
             .chars()
-            .any(|c| c == '\0' || c.is_control() || "&|^%<>\"`;$!".contains(c))
+            .any(|c| c == '\0' || c.is_control() || "&|^%<>\"`;$!,(){}'*?".contains(c))
     {
         return Err(ComposerError::InvalidQuery);
     }

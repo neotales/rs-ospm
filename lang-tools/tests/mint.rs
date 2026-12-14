@@ -80,10 +80,10 @@ fn mint_package_validation_and_operations() {
     let pkg = MintPackage::new("realm/SwiftLint@0.57.0").unwrap();
 
     retry(|| mint.install(&pkg)).unwrap();
-    assert_eq!(fake.args(), vec!["install", "realm/SwiftLint@0.57.0"]);
+    assert_eq!(fake.args(), vec!["install", "--", "realm/SwiftLint@0.57.0"]);
 
     retry(|| mint.uninstall(&PackageName::new("SwiftLint").unwrap())).unwrap();
-    assert_eq!(fake.args(), vec!["uninstall", "SwiftLint"]);
+    assert_eq!(fake.args(), vec!["uninstall", "--", "SwiftLint"]);
 
     let listed = retry(|| mint.list()).unwrap();
     assert_eq!(listed.len(), 1);

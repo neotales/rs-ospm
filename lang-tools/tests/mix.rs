@@ -78,19 +78,33 @@ fn mix_escript_operations_and_listing() {
     retry(|| mix.install(&pkg)).unwrap();
     assert_eq!(
         fake.args(),
-        vec!["escript.install", "hex", "earmark", "--force"]
+        vec!["escript.install", "hex", "--force", "--", "earmark"]
     );
 
     retry(|| mix.install_version(&pkg, "1.4.46")).unwrap();
     assert_eq!(
         fake.args(),
-        vec!["escript.install", "hex", "earmark", "1.4.46", "--force"]
+        vec![
+            "escript.install",
+            "hex",
+            "--force",
+            "--",
+            "earmark",
+            "1.4.46"
+        ]
     );
 
     let listed = retry(|| mix.list("", &QueryOptions::default())).unwrap();
     assert_eq!(listed.len(), 2);
     assert!(retry(|| mix.is_installed(&pkg)).unwrap());
+    assert!(matches!(
+        mix.list("", &QueryOptions::new().with_version("1.4.46")),
+        Err(MixError::UnsupportedOption(key)) if key == "version"
+    ));
 
     retry(|| mix.remove(&pkg)).unwrap();
-    assert_eq!(fake.args(), vec!["escript.uninstall", "earmark", "--force"]);
+    assert_eq!(
+        fake.args(),
+        vec!["escript.uninstall", "--force", "--", "earmark"]
+    );
 }

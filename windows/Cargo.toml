@@ -24,7 +24,7 @@ all = [
 ]
 chocolatey-cli = ["dep:neotales-exec"]
 installers-https = ["dep:reqwest", "dep:tempfile", "installers-local"]
-installers-local = ["dep:flate2", "dep:neotales-exec", "dep:sha2", "dep:zip"]
+installers-local = ["dep:flate2", "dep:neotales-exec", "dep:sha2", "dep:tempfile", "dep:zip"]
 scoop-cli = ["dep:neotales-exec"]
 win-installer = ["installers-https"]
 winget-cli = ["dep:neotales-exec"]

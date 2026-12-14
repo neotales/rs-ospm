@@ -1,7 +1,7 @@
 # neotales-ospm-unix
 
 Feature-gated MIT package management CLI backends for macOS (`brew`, `macports-cli`),
-FreeBSD (`freebsd-ports`), and NetBSD (`pkgin`).
+FreeBSD (`freebsd-pkg`, `freebsd-ports`), and NetBSD (`pkgin`).
 
 By [x0craft](https://github.com/x0craft).
 
@@ -21,29 +21,43 @@ All backends default to disabled (`default = []`).
 
 ## What you can do 🚀
 
-**Drive Homebrew, MacPorts, FreeBSD Ports, and NetBSD pkgin without a shell.** 🍺 Every
+**Drive Homebrew, MacPorts, FreeBSD binary `pkg`, FreeBSD Ports, and NetBSD pkgin without a shell.** 🍺 Every
 command runs directly with bounded output capture, timeouts, flag checks, and
 explicit non-interactive flags where supported.
 
 ```rust,no_run
+# #[cfg(feature = "brew")]
+# fn main() -> Result<(), neotales_ospm_unix::brew::BrewError> {
 use neotales_ospm_unix::brew::Brew;
 
 let brew = Brew::new();
 let installed = brew.installed()?;
 println!("Installed formulae: {}", installed.formulae.len());
-# Ok::<(), neotales_ospm_unix::brew::BrewError>(())
+# Ok(())
+# }
+# #[cfg(not(feature = "brew"))]
+# fn main() {}
 ```
 
 ## Features ⚙️
 
 - `brew`: Homebrew formulae and casks (parses Homebrew v2 JSON output)
-- `macports-cli`: MacPorts CLI (`port`)
-- `freebsd-ports`: FreeBSD `pkg` / ports tree integration
+- `macports-cli`: MacPorts CLI (`port`), with `port sync` for source refresh and explicit `selfupdate()`
+- `freebsd-pkg`: FreeBSD binary package manager (`pkg`) lifecycle backend
+- `freebsd-ports`: FreeBSD `pkg` / ports tree source-build integration
 - `pkgin`: NetBSD pkgsrc binary package manager (`pkgin`, opt-in `with_assume_yes(true)` for `-y`)
+
+### NetBSD `pkgin` bulk upgrades
+
+Upstream NetBSD `pkgin upgrade <pkg>` ignores the package operand and upgrades the
+entire system. `Pkgin` therefore intentionally does **not** implement the portable
+`Update` trait; use the explicit bulk `Pkgin::upgrade_all()` or
+`Pkgin::full_upgrade()` methods instead.
+
 - `all`: enables every backend in this crate
 
 ## Licence 📄
 
-Licensed under [MIT](LICENSE.md).
+Licensed under [MIT](https://github.com/neotales/rs-ospm/blob/dev/unix/LICENSE.md).
 
 Copyright (c) 2026 [Neotales](https://github.com/neotales) and [x0craft](https://github.com/x0craft).

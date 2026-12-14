@@ -19,6 +19,7 @@ use crate::{
 };
 
 /// Failure while invoking `uv tool`.
+#[non_exhaustive]
 #[derive(Debug)]
 pub enum UvError {
     /// Process startup or pipe error.
@@ -119,6 +120,7 @@ impl UvTool {
             self.command()
                 .args(["tool", subcommand])
                 .args(flags)
+                .arg("--")
                 .arg(target),
         )
         .map_err(UvError::Io)?;

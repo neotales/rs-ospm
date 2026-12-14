@@ -65,7 +65,10 @@ pub const CLSID_CREATE_COMPOSITE_PACKAGE_CATALOG_OPTIONS: Guid =
 /// Production CLSID for `Microsoft.Management.Deployment.InstallOptions`.
 pub const CLSID_INSTALL_OPTIONS: Guid = Guid::from_u128(0x1095F097_EB96_453B_B4E6_1613637F3B14);
 /// Production CLSID for `Microsoft.Management.Deployment.UninstallOptions`.
-pub const CLSID_UNINSTALL_OPTIONS: Guid = Guid::from_u128(0xE1D9A11E_9F85_4D87_9C17_2B93143ADBCE);
+///
+/// Matches Microsoft `ComClsids.h:8-13`:
+/// `E1D9A11E-9F85-4D87-9C17-2B93143ADB8D`.
+pub const CLSID_UNINSTALL_OPTIONS: Guid = Guid::from_u128(0xE1D9A11E_9F85_4D87_9C17_2B93143ADB8D);
 /// Production CLSID for `Microsoft.Management.Deployment.PackageMatchFilter`.
 pub const CLSID_PACKAGE_MATCH_FILTER: Guid =
     Guid::from_u128(0xD02C9DAF_99DC_429C_B503_4E504E4AB000);
@@ -75,6 +78,7 @@ pub const IID_IUNKNOWN: Guid = Guid::from_u128(0x00000000_0000_0000_C000_0000000
 pub const IID_IINSPECTABLE: Guid = Guid::from_u128(0xAF86E2E0_B12D_4C6A_9C5A_D7AA65101E90);
 
 /// Error returned while initializing or calling WinGet's COM/WinRT API.
+#[non_exhaustive]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum WingetComError {
     /// Current host target is not Windows.
@@ -260,6 +264,15 @@ mod win {
         }
 
         /// Connects to an explicit WinGet `PackageManager` COM CLSID via `CoCreateInstance`.
+        ///
+        /// # Safety boundary
+        ///
+        /// `clsid` selects which registered out-of-process COM server is
+        /// activated with `CLSCTX_LOCAL_SERVER` under the caller's token. This
+        /// method performs no allowlist check, so a caller must pass only
+        /// trusted Microsoft WinGet CLSIDs (such as [`CLSID_PACKAGE_MANAGER`] or
+        /// [`CLSID_PACKAGE_MANAGER_PREVIEW`]); an arbitrary CLSID activates the
+        /// server registered for it.
         pub fn connect_with_clsid(clsid: Guid) -> Result<Self, WingetComError> {
             let ole32 = load_system_dll("ole32.dll")?;
             let combase = load_system_dll("combase.dll")?;
@@ -427,6 +440,10 @@ mod non_win {
         }
 
         /// Connects to an explicit WinGet COM CLSID (Windows-only).
+        ///
+        /// On non-Windows targets this always returns
+        /// [`WingetComError::UnsupportedPlatform`]; see the Windows
+        /// implementation for the CLSID trust-boundary contract.
         pub fn connect_with_clsid(_clsid: Guid) -> Result<Self, WingetComError> {
             Err(WingetComError::UnsupportedPlatform)
         }

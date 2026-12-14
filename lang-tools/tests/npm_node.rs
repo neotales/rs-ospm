@@ -4,6 +4,7 @@
 mod npm_support;
 
 use std::path::Path;
+use std::time::Duration;
 
 use neotales_ospm_lang_tools::npm::{NodeError, NodeRuntime};
 use npm_support::{FakeProcess, with_node_retry};
@@ -64,6 +65,41 @@ fn version_failure_reports_status_and_stderr() {
             assert_eq!(stderr, b"node: not found\n");
         }
         other => panic!("unexpected error: {other:?}"),
+    }
+}
+
+#[test]
+fn version_redacts_stderr_credentials() {
+    let fake = FakeProcess::new(
+        "node",
+        "",
+        "error fetching https://user:secret@registry.example.org/node\n",
+        1,
+    );
+    let node = NodeRuntime::with_executable(fake.executable());
+    match with_node_retry(|| node.version()).unwrap_err() {
+        NodeError::Exit { stderr, .. } => {
+            let text = String::from_utf8_lossy(&stderr);
+            assert!(!text.contains("secret"));
+            assert!(text.contains("[REDACTED]@registry.example.org"));
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+}
+
+#[test]
+fn version_uses_configured_timeout() {
+    let fake = FakeProcess::with_body("node", "#!/bin/sh\nsleep 2\n");
+    let node =
+        NodeRuntime::with_executable(fake.executable()).with_timeout(Duration::from_millis(100));
+    match with_node_retry(|| node.version()).unwrap_err() {
+        NodeError::Io(error) => {
+            assert!(
+                error.to_string().contains("timed out"),
+                "unexpected error: {error}"
+            );
+        }
+        other => panic!("expected timeout error, got {other:?}"),
     }
 }
 

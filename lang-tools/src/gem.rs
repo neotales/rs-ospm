@@ -16,6 +16,7 @@ use crate::{
 };
 
 /// Failure while invoking RubyGems (`gem`).
+#[non_exhaustive]
 #[derive(Debug)]
 pub enum GemError {
     /// Process startup or pipe error.
@@ -149,7 +150,7 @@ impl Install for Gem {
             validate_version(version)?;
             cmd = cmd.args(["-v", version]);
         }
-        cmd = cmd.args(&options.flags).arg(package.as_str());
+        cmd = cmd.args(&options.flags).arg("--").arg(package.as_str());
         check(bound_status(cmd).map_err(GemError::Io)?)
     }
 }
@@ -175,6 +176,7 @@ impl Remove for Gem {
             self.command()
                 .args(["uninstall", "--all", "--executables"])
                 .args(&options.flags)
+                .arg("--")
                 .arg(package.as_str()),
         )
         .map_err(GemError::Io)?;
@@ -206,6 +208,7 @@ impl Update for Gem {
         cmd = cmd
             .arg("--no-document")
             .args(&options.flags)
+            .arg("--")
             .arg(package.as_str());
         check(bound_status(cmd).map_err(GemError::Io)?)
     }
@@ -243,7 +246,19 @@ impl Search for Gem {
             return Err(GemError::UnsupportedOption(key.clone()));
         }
         validate_query(query, false)?;
-        let stdout = self.text_output(&["search", "--remote", query], &options.flags)?;
+        validate_cli_flags_str(&options.flags).map_err(|msg| {
+            GemError::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, msg))
+        })?;
+        let output = bound_capture(
+            self.command()
+                .args(["search", "--remote"])
+                .args(&options.flags)
+                .arg("--")
+                .arg(query)
+                .env("LC_ALL", "C"),
+        )
+        .map_err(GemError::Io)?;
+        let stdout = check_capture(output)?;
         Ok(parse_gem_list(&stdout, "", options.version.as_deref()))
     }
 }

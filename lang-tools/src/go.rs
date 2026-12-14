@@ -68,7 +68,7 @@ impl Go {
     /// directory, environment, or output handling before spawning it.
     pub fn command_for(&self, command: &GoCommand) -> Command {
         let argument = command.argument();
-        self.command().arg("install").arg(argument)
+        self.command().arg("install").arg("--").arg(argument)
     }
 
     /// Installs the command with an explicit module version.
@@ -99,6 +99,7 @@ impl Go {
             self.command()
                 .arg("install")
                 .args(&flags)
+                .arg("--")
                 .arg(command.argument()),
         )
         .map_err(GoError::Io)?;
@@ -171,6 +172,7 @@ impl GoCommand {
 }
 
 /// A module command or version that cannot be installed safely.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum InvalidCommand {
     /// The module path is empty, contains a `...` wildcard, starts with `-` or
@@ -202,6 +204,7 @@ impl fmt::Display for InvalidCommand {
 impl Error for InvalidCommand {}
 
 /// Failure invoking the Go toolchain.
+#[non_exhaustive]
 #[derive(Debug)]
 pub enum GoError {
     /// The process could not be started or its output could not be read.

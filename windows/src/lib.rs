@@ -52,22 +52,80 @@ pub(crate) fn bound_capture(cmd: neotales_exec::Command) -> neotales_exec::Comma
 ))]
 pub(crate) fn bound_status(cmd: neotales_exec::Command) -> neotales_exec::Command {
     cmd.max_output_bytes(MAX_CLI_OUTPUT_BYTES)
+        .fail_on_output_limit(true)
         .timeout(CLI_TIMEOUT)
 }
 
+/// Returns whether `ch` is unsafe inside a Windows `.cmd` or PowerShell argument.
 #[cfg(any(
     feature = "chocolatey-cli",
     feature = "scoop-cli",
     feature = "winget-cli"
 ))]
-pub(crate) fn validate_cli_flags(flags: &[String], reject_cmd_meta: bool) -> bool {
+pub(crate) fn is_windows_cmd_metachar(ch: char) -> bool {
+    matches!(
+        ch,
+        '&' | '|'
+            | '<'
+            | '>'
+            | '^'
+            | '%'
+            | '!'
+            | '"'
+            | '`'
+            | ';'
+            | ','
+            | '('
+            | ')'
+            | '$'
+            | '\''
+            | '{'
+            | '}'
+            | '*'
+            | '?'
+            | '\r'
+            | '\n'
+            | '\0'
+    )
+}
+
+/// Validates an extra CLI flag before it is passed to a Windows package manager.
+///
+/// Rejects whitespace-only or untrimmed values, leading `/` Windows switches,
+/// non-flag arguments, and `.cmd`/PowerShell metacharacters.
+#[cfg(any(
+    feature = "chocolatey-cli",
+    feature = "scoop-cli",
+    feature = "winget-cli"
+))]
+pub(crate) fn validate_cli_flags(flags: &[String], _reject_cmd_meta: bool) -> bool {
     flags.iter().all(|flag| {
-        !flag.is_empty()
+        !flag.trim().is_empty()
+            && flag == flag.trim()
             && flag.len() <= 512
-            && !flag.chars().any(|c| {
-                c == '\0' || c.is_control() || (reject_cmd_meta && "&|<>^%!\"`\r\n".contains(c))
-            })
+            && flag.starts_with('-')
+            && flag != "-"
+            && flag != "--"
+            && !flag
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace() || is_windows_cmd_metachar(c))
     })
+}
+
+/// Validates a non-empty Windows CLI query or operand (without leading `-`/`/`).
+#[cfg(any(
+    feature = "chocolatey-cli",
+    feature = "scoop-cli",
+    feature = "winget-cli"
+))]
+pub(crate) fn validate_cli_query(query: &str) -> bool {
+    !query.is_empty()
+        && query.trim() == query
+        && query.len() <= 256
+        && !query.starts_with(['-', '/'])
+        && !query
+            .chars()
+            .any(|c| c.is_control() || is_windows_cmd_metachar(c))
 }
 
 #[cfg(any(

@@ -2,6 +2,14 @@
 //!
 //! [`Pkgin`] invokes `pkgin` directly via `neotales-exec` without a shell or
 //! implicit `sudo` escalation.
+//!
+//! The portable [`Update`](neotales_ospm_core::Update) trait is intentionally
+//! not implemented:
+//! upstream NetBSD `pkgin upgrade <pkg>` ignores `<pkg>` and upgrades the
+//! entire system, so a single-package update cannot be expressed through this
+//! backend. Use [`Pkgin::upgrade_all`] or [`Pkgin::full_upgrade`] for explicit
+//! bulk upgrades instead.
+//!
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
@@ -13,12 +21,13 @@ use std::process::{ExitStatus, Stdio};
 use neotales_exec::{Command, Output};
 use neotales_ospm_core::{
     ActionOptions, Install, IsInstalled, List, Package, PackageName, QueryOptions, Remove, Search,
-    Update, UpdateSources,
+    UpdateSources,
 };
 
 use crate::{bound_capture, bound_status, exec_err_to_io, sanitize_stderr, validate_cli_flags};
 
 /// Failure while invoking `pkgin`.
+#[non_exhaustive]
 #[derive(Debug)]
 pub enum PkginError {
     /// Process startup or pipe error.
@@ -61,6 +70,10 @@ impl Error for PkginError {
 }
 
 /// Explicit NetBSD `pkgin` CLI backend.
+///
+/// [`Update`](neotales_ospm_core::Update) is not implemented because upstream
+/// `pkgin upgrade <pkg>` ignores the package argument and upgrades the entire
+/// system; use [`Pkgin::upgrade_all`] or [`Pkgin::full_upgrade`] explicitly.
 #[derive(Clone, Debug)]
 pub struct Pkgin {
     executable: PathBuf,
@@ -105,12 +118,17 @@ impl Pkgin {
         Command::new(&self.executable)
     }
 
-    /// Upgrades all main packages (`pkgin upgrade`).
+    /// Upgrades all main packages (`pkgin upgrade`). This is a bulk full-system
+    /// operation, not a single-package upgrade.
     pub fn upgrade_all(&self) -> Result<(), PkginError> {
         self.upgrade_all_with_options(&ActionOptions::default())
     }
 
     /// Upgrades all main packages with explicit options (`pkgin [flags...] upgrade`).
+    ///
+    /// This is a bulk full-system operation; upstream `pkgin upgrade` ignores
+    /// package operands, so this backend does not implement the per-package
+    /// `Update` trait.
     pub fn upgrade_all_with_options(&self, options: &ActionOptions) -> Result<(), PkginError> {
         self.run_mutating("upgrade", None, options)
     }
@@ -173,18 +191,6 @@ impl Remove for Pkgin {
         options: &ActionOptions,
     ) -> Result<(), Self::Error> {
         self.run_mutating("remove", Some(package), options)
-    }
-}
-
-impl Update for Pkgin {
-    type Error = PkginError;
-
-    fn update_with_options(
-        &self,
-        package: &PackageName,
-        options: &ActionOptions,
-    ) -> Result<(), Self::Error> {
-        self.run_mutating("upgrade", Some(package), options)
     }
 }
 

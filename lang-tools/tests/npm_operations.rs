@@ -38,6 +38,7 @@ fn install_and_remove_use_global_prefix_and_separate_arguments() {
             "--no-fund",
             "--progress=false",
             "--ignore-scripts",
+            "--",
             "@scope/tool@1.2.3",
         ]
     );
@@ -53,6 +54,7 @@ fn install_and_remove_use_global_prefix_and_separate_arguments() {
             "--no-audit",
             "--no-fund",
             "--progress=false",
+            "--",
             "@scope/tool",
         ]
     );
@@ -74,6 +76,7 @@ fn install_allows_scripts_only_when_enabled() {
             "--no-audit",
             "--no-fund",
             "--progress=false",
+            "--",
             "eslint@9.0.0",
         ]
     );

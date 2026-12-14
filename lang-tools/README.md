@@ -28,13 +28,18 @@ timeouts, flag validation, redacted stderr errors, and Windows batch-wrapper
 metacharacter checks.
 
 ```rust,no_run
+# #[cfg(feature = "cargo")]
+# fn main() -> Result<(), neotales_ospm_lang_tools::cargo::CargoError> {
 use neotales_ospm_lang_tools::cargo::Cargo;
 use neotales_ospm_lang_tools::core::{Install, PackageName};
 
 let cargo = Cargo::new();
 let package = PackageName::new("ripgrep").expect("valid crate name");
 cargo.install(&package)?;
-# Ok::<(), neotales_ospm_lang_tools::cargo::CargoError>(())
+# Ok(())
+# }
+# #[cfg(not(feature = "cargo"))]
+# fn main() {}
 ```
 
 ## Features ⚙️
@@ -44,6 +49,6 @@ cargo.install(&package)?;
 
 ## Licence 📄
 
-Licensed under [MIT](LICENSE.md).
+Licensed under [MIT](https://github.com/neotales/rs-ospm/blob/dev/lang-tools/LICENSE.md).
 
 Copyright (c) 2026 [Neotales](https://github.com/neotales) and [x0craft](https://github.com/x0craft).

@@ -41,6 +41,7 @@ impl DotnetToolScope {
 }
 
 /// Failure while invoking `dotnet tool`.
+#[non_exhaustive]
 #[derive(Debug)]
 pub enum DotnetError {
     /// Process startup or pipe error.
@@ -191,7 +192,7 @@ impl DotnetTool {
             validate_version(version)?;
             cmd = cmd.args(["--version", version]);
         }
-        cmd = cmd.args(&options.flags).arg(package.as_str());
+        cmd = cmd.args(&options.flags).arg("--").arg(package.as_str());
         check(bound_status(cmd).map_err(DotnetError::Io)?)
     }
 }
@@ -292,12 +293,14 @@ impl Search for DotnetTool {
             key: "flags".into(),
             expected,
         })?;
-        let mut cmd = self.command().args(["tool", "search", query]);
+        let mut cmd = self.command().args(["tool", "search"]);
         if let Some(limit) = take {
             cmd = cmd.args(["--take", &limit.to_string()]);
         }
         let output = bound_capture(
             cmd.args(&options.flags)
+                .arg("--")
+                .arg(query)
                 .env("DOTNET_NOLOGO", "1")
                 .env("LC_ALL", "C"),
         )

@@ -15,6 +15,7 @@ use crate::{
 };
 
 /// Failure while invoking `luarocks`.
+#[non_exhaustive]
 #[derive(Debug)]
 pub enum LuaRocksError {
     /// Process startup or pipe error.
@@ -140,7 +141,7 @@ impl Install for LuaRocks {
         if self.local {
             cmd = cmd.arg("--local");
         }
-        cmd = cmd.args(&options.flags).arg(package.as_str());
+        cmd = cmd.args(&options.flags).arg("--").arg(package.as_str());
         if let Some(version) = &options.version {
             validate_version(version)?;
             cmd = cmd.arg(version);
@@ -167,7 +168,7 @@ impl Remove for LuaRocks {
         if self.local {
             cmd = cmd.arg("--local");
         }
-        cmd = cmd.args(&options.flags).arg(package.as_str());
+        cmd = cmd.args(&options.flags).arg("--").arg(package.as_str());
         if let Some(version) = &options.version {
             validate_version(version)?;
             cmd = cmd.arg(version);
@@ -228,6 +229,7 @@ impl Search for LuaRocks {
             self.command()
                 .args(["search", "--porcelain"])
                 .args(&options.flags)
+                .arg("--")
                 .arg(query)
                 .env("LC_ALL", "C"),
         )

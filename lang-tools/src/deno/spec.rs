@@ -49,6 +49,7 @@ impl fmt::Display for ExecutableName {
 
 /// An executable name that cannot be installed safely.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum InvalidExecutableName {
     /// The name is empty.
     Empty,
@@ -121,6 +122,7 @@ impl fmt::Display for PackageName {
 
 /// A package name that cannot be passed to Deno safely.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum InvalidPackageName {
     /// The name is empty, too long, malformed, or contains an unsupported
     /// character.
@@ -232,6 +234,7 @@ impl fmt::Display for RegistryPackage {
 
 /// A package name or version that this provider will not pass to Deno.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum InvalidPackage {
     /// The name is empty, too long, malformed, or uses an unsupported
     /// character.
@@ -319,6 +322,7 @@ impl ScriptSource {
 
 /// A script source that cannot be installed safely.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum InvalidScript {
     /// A local script path is relative.
     RelativePath,

@@ -76,16 +76,16 @@ fn uv_tool_install_upgrade_list_and_pep503_check() {
     let pkg = PackageName::new("My_Tool").unwrap();
 
     retry(|| uv.install(&pkg)).unwrap();
-    assert_eq!(fake.args(), vec!["tool", "install", "My_Tool"]);
+    assert_eq!(fake.args(), vec!["tool", "install", "--", "My_Tool"]);
 
     retry(|| uv.install_version(&pkg, "1.2.3")).unwrap();
-    assert_eq!(fake.args(), vec!["tool", "install", "My_Tool==1.2.3"]);
+    assert_eq!(fake.args(), vec!["tool", "install", "--", "My_Tool==1.2.3"]);
 
     retry(|| uv.update(&pkg)).unwrap();
-    assert_eq!(fake.args(), vec!["tool", "upgrade", "My_Tool"]);
+    assert_eq!(fake.args(), vec!["tool", "upgrade", "--", "My_Tool"]);
 
     retry(|| uv.remove(&pkg)).unwrap();
-    assert_eq!(fake.args(), vec!["tool", "uninstall", "My_Tool"]);
+    assert_eq!(fake.args(), vec!["tool", "uninstall", "--", "My_Tool"]);
 
     let listed = retry(|| uv.list("", &QueryOptions::default())).unwrap();
     assert_eq!(fake.args(), vec!["tool", "list"]);

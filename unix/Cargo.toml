@@ -1,6 +1,6 @@
 [package]
 name = "neotales-ospm-unix"
-description = "Feature-gated MIT macOS and BSD package management CLI backends (brew, macports, freebsd-ports, pkgin)"
+description = "Feature-gated MIT macOS and BSD package management CLI backends (brew, macports, freebsd-pkg, freebsd-ports, pkgin)"
 version = "0.0.0-alpha.2"
 edition = "2024"
 rust-version = "1.100"
@@ -13,8 +13,9 @@ categories = ["os"]
 
 [features]
 default = []
-all = ["brew", "freebsd-ports", "macports-cli", "pkgin"]
+all = ["brew", "freebsd-pkg", "freebsd-ports", "macports-cli", "pkgin"]
 brew = ["dep:neotales-exec", "dep:serde_json"]
+freebsd-pkg = ["dep:neotales-exec"]
 freebsd-ports = ["dep:neotales-exec"]
 macports-cli = ["dep:neotales-exec"]
 pkgin = ["dep:neotales-exec"]

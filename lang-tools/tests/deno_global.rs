@@ -44,6 +44,7 @@ fn install_global_passes_an_exact_specifier_and_explicit_name() {
             root.to_str().unwrap(),
             "--name",
             "example-tool",
+            "--",
             "jsr:@example/tool@1.2.3",
         ]
     );
@@ -113,6 +114,7 @@ fn replace_global_passes_force() {
             "--name",
             "example-tool",
             "--force",
+            "--",
             "jsr:@example/tool@1.2.3",
         ]
     );
@@ -195,6 +197,7 @@ fn uninstall_global_passes_the_name() {
             "--global",
             "--root",
             root.to_str().unwrap(),
+            "--",
             "example-tool",
         ]
     );

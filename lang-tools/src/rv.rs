@@ -16,6 +16,7 @@ use crate::{
 };
 
 /// Failure while invoking Spinel `rv tool`.
+#[non_exhaustive]
 #[derive(Debug)]
 pub enum RvError {
     /// Process startup or pipe error.
@@ -117,6 +118,7 @@ impl RvTool {
                 .arg("tool")
                 .args(args)
                 .args(flags)
+                .arg("--")
                 .arg(target),
         )
         .map_err(RvError::Io)?;

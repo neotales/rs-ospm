@@ -22,16 +22,22 @@ All backends default to disabled (`default = []`).
 
 **Drive Windows package managers and installers cleanly.** 🪟 CLI backends
 validate arguments against Windows batch-wrapper metacharacters, enforce bounded
-output capture and timeouts, and never invoke a shell.
+output capture and timeouts, and never invoke a shell (except where documented
+for MSIX/AppX PowerShell installation plans).
 
 ```rust,no_run
+# #[cfg(feature = "winget-cli")]
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
 use neotales_ospm_windows::core::{Install, PackageName};
 use neotales_ospm_windows::winget_cli::Winget;
 
 let winget = Winget::new().with_accept_agreements(true);
 let package = PackageName::new("Git.Git").expect("valid name");
 winget.install(&package)?;
-# Ok::<(), Box<dyn std::error::Error>>(())
+# Ok(())
+# }
+# #[cfg(not(feature = "winget-cli"))]
+# fn main() {}
 ```
 
 ## Features ⚙️
@@ -43,6 +49,6 @@ winget.install(&package)?;
 
 ## Licence 📄
 
-Licensed under [MIT](LICENSE.md).
+Licensed under [MIT](https://github.com/neotales/rs-ospm/blob/dev/windows/LICENSE.md).
 
 Copyright (c) 2026 [Neotales](https://github.com/neotales) and [x0craft](https://github.com/x0craft).

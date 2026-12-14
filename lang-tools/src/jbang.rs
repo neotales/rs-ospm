@@ -64,6 +64,7 @@ impl fmt::Display for InvalidJbangAppRef {
 impl Error for InvalidJbangAppRef {}
 
 /// Failure while invoking `jbang app`.
+#[non_exhaustive]
 #[derive(Debug)]
 pub enum JbangError {
     /// Process startup or pipe error.
@@ -179,7 +180,7 @@ impl Jbang {
         if let Some(name) = command_name {
             cmd = cmd.args(["--name", name.as_str()]);
         }
-        cmd = cmd.args(&flags).arg(app_ref.as_str());
+        cmd = cmd.args(&flags).arg("--").arg(app_ref.as_str());
         check(bound_status(cmd).map_err(JbangError::Io)?)
     }
 
@@ -205,6 +206,7 @@ impl Jbang {
             self.command()
                 .args(["app", "uninstall"])
                 .args(&flags)
+                .arg("--")
                 .arg(name.as_str()),
         )
         .map_err(JbangError::Io)?;

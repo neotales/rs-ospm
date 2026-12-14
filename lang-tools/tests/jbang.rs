@@ -88,6 +88,7 @@ fn jbang_app_operations_and_parsing() {
             "--force",
             "--name",
             "hello",
+            "--",
             "hello@jbangdev"
         ]
     );
@@ -98,7 +99,7 @@ fn jbang_app_operations_and_parsing() {
     assert!(retry(|| jbang.is_installed(&name)).unwrap());
 
     retry(|| jbang.uninstall(&name)).unwrap();
-    assert_eq!(fake.args(), vec!["app", "uninstall", "hello"]);
+    assert_eq!(fake.args(), vec!["app", "uninstall", "--", "hello"]);
 
     let plain_fake = FakeBin::new("jbang\nvaelget-hi\n");
     let plain_jbang = Jbang::with_executable(plain_fake.path());

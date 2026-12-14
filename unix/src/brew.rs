@@ -18,7 +18,7 @@ use std::process::{ExitStatus, Stdio};
 use neotales_exec::Command;
 use serde_json::Value;
 
-use crate::{bound_capture, bound_status, exec_err_to_io};
+use crate::{bound_capture, bound_status, exec_err_to_io, sanitize_stderr};
 
 /// Environment variables every wrapped operation sets.
 ///
@@ -138,6 +138,7 @@ impl Brew {
             .env("HOMEBREW_NO_INSTALL_UPGRADE", "1")
             .args(["install", "--formula", "--no-ask"])
             .args(&flags)
+            .arg("--")
             .arg(formula.as_str());
         run(command)
     }
@@ -159,6 +160,7 @@ impl Brew {
             .env("HOMEBREW_NO_INSTALL_UPGRADE", "1")
             .args(["install", "--cask", "--no-ask"])
             .args(&flags)
+            .arg("--")
             .arg(cask.as_str());
         run(command)
     }
@@ -183,6 +185,7 @@ impl Brew {
             .operation_command()
             .args(["uninstall", "--formula"])
             .args(&flags)
+            .arg("--")
             .arg(formula.as_str());
         run(command)
     }
@@ -207,6 +210,7 @@ impl Brew {
             .operation_command()
             .args(["uninstall", "--cask"])
             .args(&flags)
+            .arg("--")
             .arg(cask.as_str());
         run(command)
     }
@@ -231,6 +235,7 @@ impl Brew {
             .operation_command()
             .args(["upgrade", "--formula", "--no-ask"])
             .args(&flags)
+            .arg("--")
             .arg(formula.as_str());
         run(command)
     }
@@ -251,6 +256,7 @@ impl Brew {
             .operation_command()
             .args(["upgrade", "--cask", "--no-ask"])
             .args(&flags)
+            .arg("--")
             .arg(cask.as_str());
         run(command)
     }
@@ -270,7 +276,18 @@ where
                 "non-UTF-8 brew flag",
             ))
         })?;
-        if text.is_empty() || text.len() > 512 || text.chars().any(|c| c == '\0' || c.is_control())
+        if text.trim().is_empty()
+            || text != text.trim()
+            || text.len() > 512
+            || !text.starts_with('-')
+            || text == "-"
+            || text == "--"
+            || text.chars().any(|c| {
+                c == '\0'
+                    || c.is_control()
+                    || c.is_whitespace()
+                    || "&|<>^%!\"`;$()'*?{}".contains(c)
+            })
         {
             return Err(BrewError::Io(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -306,7 +323,10 @@ fn check_status(status: ExitStatus, stderr: Vec<u8>) -> Result<(), BrewError> {
     if status.success() {
         Ok(())
     } else {
-        Err(BrewError::Exit { status, stderr })
+        Err(BrewError::Exit {
+            status,
+            stderr: sanitize_stderr(&stderr),
+        })
     }
 }
 
@@ -462,6 +482,7 @@ pub struct OutdatedPackage {
 }
 
 /// Failure invoking `brew` or reading its output.
+#[non_exhaustive]
 #[derive(Debug)]
 pub enum BrewError {
     /// The process could not be started or its output could not be read.

@@ -83,6 +83,7 @@ impl fmt::Display for InvalidMintPackage {
 impl Error for InvalidMintPackage {}
 
 /// Failure while invoking `mint`.
+#[non_exhaustive]
 #[derive(Debug)]
 pub enum MintError {
     /// Process startup or pipe error.
@@ -178,6 +179,7 @@ impl Mint {
             self.command()
                 .arg("install")
                 .args(&flags)
+                .arg("--")
                 .arg(package.as_str()),
         )
         .map_err(MintError::Io)?;
@@ -210,6 +212,7 @@ impl Mint {
             self.command()
                 .arg("uninstall")
                 .args(&flags)
+                .arg("--")
                 .arg(package.as_str()),
         )
         .map_err(MintError::Io)?;

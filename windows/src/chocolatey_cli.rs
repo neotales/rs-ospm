@@ -8,12 +8,16 @@ use std::process::{ExitStatus, Stdio};
 use neotales_exec::{Command, Output};
 use neotales_ospm_core::{
     ActionOptions, Install, IsInstalled, List, Package, PackageName, QueryOptions, Remove, Search,
-    Update,
+    Update, sanitize_stderr,
 };
 
-use crate::{bound_capture, bound_status, exec_err_to_io, validate_cli_flags};
+use crate::{
+    bound_capture, bound_status, exec_err_to_io, is_windows_cmd_metachar, validate_cli_flags,
+    validate_cli_query,
+};
 
 /// Failure while invoking Chocolatey.
+#[non_exhaustive]
 #[derive(Debug)]
 pub enum ChocolateyError {
     /// Process startup or pipe error.
@@ -112,7 +116,7 @@ impl Chocolatey {
     ) -> Result<(), ChocolateyError> {
         reject_action_extra(options)?;
         validate_flags(&options.flags)?;
-        let mut cmd = self.command().arg(verb).arg(package.as_str());
+        let mut cmd = self.command().arg(verb).args(&options.flags);
         if self.assume_yes {
             cmd = cmd.arg("-y");
         }
@@ -121,7 +125,8 @@ impl Chocolatey {
             cmd = cmd.args(["--version", version]);
         }
         cmd = bound_status(
-            cmd.args(&options.flags)
+            cmd.arg("--")
+                .arg(package.as_str())
                 .stdin(Stdio::inherit())
                 .stdout(Stdio::inherit())
                 .stderr(Stdio::piped()),
@@ -132,9 +137,8 @@ impl Chocolatey {
         )
     }
 
-    fn text_output(&self, args: &[&str], flags: &[String]) -> Result<String, ChocolateyError> {
-        validate_flags(flags)?;
-        let output = bound_capture(self.command().args(args).args(flags).stdin(Stdio::null()))
+    fn capture_output(&self, command: Command) -> Result<String, ChocolateyError> {
+        let output = bound_capture(command.stdin(Stdio::null()))
             .output()
             .map_err(|err| ChocolateyError::Io(exec_err_to_io(err)))?;
         check_capture(output)
@@ -187,11 +191,12 @@ impl List for Chocolatey {
         if let Some(ver) = &options.version {
             validate_version(ver)?;
         }
-        let mut args = vec!["list", "-r"];
+        validate_flags(&options.flags)?;
+        let mut cmd = self.command().args(["list", "-r"]).args(&options.flags);
         if !query.is_empty() {
-            args.push(query);
+            cmd = cmd.arg("--").arg(query);
         }
-        let stdout = self.text_output(&args, &options.flags)?;
+        let stdout = self.capture_output(cmd)?;
         Ok(parse_pipe_delimited(
             &stdout,
             query,
@@ -220,7 +225,14 @@ impl Search for Chocolatey {
         if let Some(ver) = &options.version {
             validate_version(ver)?;
         }
-        let stdout = self.text_output(&["search", "-r", query], &options.flags)?;
+        validate_flags(&options.flags)?;
+        let stdout = self.capture_output(
+            self.command()
+                .args(["search", "-r"])
+                .args(&options.flags)
+                .arg("--")
+                .arg(query),
+        )?;
         Ok(parse_pipe_delimited(
             &stdout,
             query,
@@ -238,11 +250,12 @@ fn validate_flags(flags: &[String]) -> Result<(), ChocolateyError> {
 
 fn validate_version(version: &str) -> Result<(), ChocolateyError> {
     if version.trim().is_empty()
+        || version != version.trim()
         || version.len() > 128
-        || version.starts_with('-')
+        || version.starts_with(['-', '/'])
         || version
             .chars()
-            .any(|c| c.is_whitespace() || c.is_control() || "&|<>^%!\"`".contains(c))
+            .any(|c| c.is_whitespace() || c.is_control() || is_windows_cmd_metachar(c))
     {
         return Err(ChocolateyError::InvalidVersion);
     }
@@ -271,12 +284,7 @@ fn validate_query(query: &str, allow_empty: bool) -> Result<(), ChocolateyError>
             Err(ChocolateyError::InvalidQuery)
         };
     }
-    if query.len() > 256
-        || query.starts_with('-')
-        || query
-            .chars()
-            .any(|c| c == '\0' || c.is_control() || "&|^%<>\"`;$!".contains(c))
-    {
+    if !validate_cli_query(query) {
         return Err(ChocolateyError::InvalidQuery);
     }
     Ok(())
@@ -316,7 +324,7 @@ fn check(output: Output) -> Result<(), ChocolateyError> {
     } else {
         Err(ChocolateyError::CommandFailed {
             status: output.status,
-            stderr: output.stderr,
+            stderr: sanitize_stderr(&String::from_utf8_lossy(&output.stderr)).into_bytes(),
         })
     }
 }
@@ -325,7 +333,7 @@ fn check_capture(output: Output) -> Result<String, ChocolateyError> {
     if !output.status.success() {
         return Err(ChocolateyError::CommandFailed {
             status: output.status,
-            stderr: output.stderr,
+            stderr: sanitize_stderr(&String::from_utf8_lossy(&output.stderr)).into_bytes(),
         });
     }
     String::from_utf8(output.stdout).map_err(|_| ChocolateyError::CommandFailed {

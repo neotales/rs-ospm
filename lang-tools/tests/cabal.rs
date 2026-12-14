@@ -93,6 +93,7 @@ fn cabal_operations_search_and_installdir_list() {
             "install",
             &format!("--installdir={}", bin_dir.display()),
             "--overwrite-policy=always",
+            "--",
             "hello"
         ]
     );
@@ -101,10 +102,14 @@ fn cabal_operations_search_and_installdir_list() {
     assert_eq!(fake.args().last().unwrap(), "hello-1.0.0.2");
 
     let hits = retry(|| cabal.search("hello", &QueryOptions::default())).unwrap();
-    assert_eq!(fake.args(), vec!["list", "--simple-output", "hello"]);
+    assert_eq!(fake.args(), vec!["list", "--simple-output", "--", "hello"]);
     assert_eq!(hits.len(), 2);
     assert_eq!(hits[0].version, "1.0.0.2");
 
     assert!(cabal.is_installed(&pkg).unwrap());
     assert_eq!(cabal.list("", &QueryOptions::default()).unwrap().len(), 1);
+    assert!(matches!(
+        cabal.list("", &QueryOptions::new().with_version("1.0.0.2")),
+        Err(CabalError::UnsupportedOption(key)) if key == "version"
+    ));
 }

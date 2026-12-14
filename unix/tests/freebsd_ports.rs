@@ -126,7 +126,7 @@ fn port_origin_validation_and_operations() {
     let found = retry(|| ports.search("ripgrep")).unwrap();
     assert_eq!(
         fake.make_args(),
-        vec!["-C", "/custom/ports", "quicksearch", "key=ripgrep"]
+        vec!["-C", "/custom/ports", "--", "quicksearch", "key=ripgrep"]
     );
     assert_eq!(found[0].name, "ripgrep");
     assert_eq!(found[0].metadata["description"], "Search tool");

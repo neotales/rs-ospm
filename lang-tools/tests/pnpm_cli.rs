@@ -76,7 +76,7 @@ fn add_global_passes_global_flag_and_exact_argument() {
 
     assert_eq!(
         read_args(&executable),
-        "add\n--global\n--save-exact\nexample-tool@1.2.3\n"
+        "add\n--global\n--save-exact\n--\nexample-tool@1.2.3\n"
     );
 }
 
@@ -89,7 +89,7 @@ fn add_global_without_version_omits_save_exact() {
 
     invoke(|| pnpm.add_global(&spec)).unwrap();
 
-    assert_eq!(read_args(&executable), "add\n--global\nexample-tool\n");
+    assert_eq!(read_args(&executable), "add\n--global\n--\nexample-tool\n");
 }
 
 #[test]
@@ -101,7 +101,10 @@ fn remove_global_passes_global_flag_and_name() {
 
     invoke(|| pnpm.remove_global(&package)).unwrap();
 
-    assert_eq!(read_args(&executable), "remove\n--global\n@example/tool\n");
+    assert_eq!(
+        read_args(&executable),
+        "remove\n--global\n--\n@example/tool\n"
+    );
 }
 
 #[test]
@@ -115,7 +118,7 @@ fn add_project_uses_directory_and_selected_section() {
 
     assert_eq!(
         read_args(&executable),
-        "add\n--save-dev\n--save-exact\n@example/tool@2.0.0-rc.1\n"
+        "add\n--save-dev\n--save-exact\n--\n@example/tool@2.0.0-rc.1\n"
     );
     assert_eq!(read_cwd(&executable), fs::canonicalize(&scratch.0).unwrap());
 }
@@ -129,7 +132,10 @@ fn add_project_regular_section_passes_save_prod() {
 
     invoke(|| pnpm.add_project(&spec, DependencySection::Regular)).unwrap();
 
-    assert_eq!(read_args(&executable), "add\n--save-prod\nexample-tool\n");
+    assert_eq!(
+        read_args(&executable),
+        "add\n--save-prod\n--\nexample-tool\n"
+    );
 }
 
 #[test]
@@ -142,11 +148,14 @@ fn add_project_maps_optional_and_peer_sections() {
     invoke(|| pnpm.add_project(&spec, DependencySection::Optional)).unwrap();
     assert_eq!(
         read_args(&executable),
-        "add\n--save-optional\nexample-tool\n"
+        "add\n--save-optional\n--\nexample-tool\n"
     );
 
     invoke(|| pnpm.add_project(&spec, DependencySection::Peer)).unwrap();
-    assert_eq!(read_args(&executable), "add\n--save-peer\nexample-tool\n");
+    assert_eq!(
+        read_args(&executable),
+        "add\n--save-peer\n--\nexample-tool\n"
+    );
 }
 
 #[test]
@@ -158,7 +167,7 @@ fn remove_project_uses_directory() {
 
     invoke(|| pnpm.remove_project(&package)).unwrap();
 
-    assert_eq!(read_args(&executable), "remove\nexample-tool\n");
+    assert_eq!(read_args(&executable), "remove\n--\nexample-tool\n");
     assert_eq!(read_cwd(&executable), fs::canonicalize(&scratch.0).unwrap());
 }
 

@@ -72,6 +72,19 @@ fn retry<T>(mut f: impl FnMut() -> Result<T, ComposerError>) -> Result<T, Compos
 fn composer_global_operations_and_json_list() {
     assert!(ComposerPackage::new("psy/psysh:^0.12").is_ok());
     assert!(ComposerPackage::new("badpkg").is_err());
+    for invalid in [
+        "psy/psysh:1.0(evil)",
+        "psy/psysh:1.0;rm",
+        "psy/psysh:1.0'x",
+        "psy/psysh:1.0{",
+        "psy/psysh:1.0?x",
+        "psy/psysh:1.0*x",
+    ] {
+        assert!(
+            ComposerPackage::new(invalid).is_err(),
+            "accepted constraint {invalid:?}"
+        );
+    }
 
     let fake = FakeBin::new(
         r#"{"installed":[{"name":"psy/psysh","version":"v0.12.7","description":"PHP REPL"}]}"#,
@@ -82,19 +95,25 @@ fn composer_global_operations_and_json_list() {
     retry(|| composer.install(&pkg)).unwrap();
     assert_eq!(
         fake.args(),
-        vec!["global", "require", "--no-interaction", "psy/psysh:^0.12"]
+        vec![
+            "global",
+            "require",
+            "--no-interaction",
+            "--",
+            "psy/psysh:^0.12"
+        ]
     );
 
     retry(|| composer.update(&pkg)).unwrap();
     assert_eq!(
         fake.args(),
-        vec!["global", "update", "--no-interaction", "psy/psysh"]
+        vec!["global", "update", "--no-interaction", "--", "psy/psysh"]
     );
 
     retry(|| composer.remove(&pkg)).unwrap();
     assert_eq!(
         fake.args(),
-        vec!["global", "remove", "--no-interaction", "psy/psysh"]
+        vec!["global", "remove", "--no-interaction", "--", "psy/psysh"]
     );
 
     let listed = retry(|| composer.list()).unwrap();

@@ -77,16 +77,16 @@ fn luarocks_operations_and_porcelain_parsing() {
     let pkg = PackageName::new("inspect").unwrap();
 
     retry(|| rocks.install(&pkg)).unwrap();
-    assert_eq!(fake.args(), vec!["install", "--local", "inspect"]);
+    assert_eq!(fake.args(), vec!["install", "--local", "--", "inspect"]);
 
     retry(|| rocks.install_version(&pkg, "3.1.3-0")).unwrap();
     assert_eq!(
         fake.args(),
-        vec!["install", "--local", "inspect", "3.1.3-0"]
+        vec!["install", "--local", "--", "inspect", "3.1.3-0"]
     );
 
     retry(|| rocks.remove(&pkg)).unwrap();
-    assert_eq!(fake.args(), vec!["remove", "--local", "inspect"]);
+    assert_eq!(fake.args(), vec!["remove", "--local", "--", "inspect"]);
 
     let listed = retry(|| rocks.list("", &QueryOptions::default())).unwrap();
     assert_eq!(fake.args(), vec!["list", "--local", "--porcelain"]);
@@ -96,6 +96,6 @@ fn luarocks_operations_and_porcelain_parsing() {
     assert!(retry(|| rocks.is_installed(&pkg)).unwrap());
 
     let hits = retry(|| rocks.search("inspect", &QueryOptions::default())).unwrap();
-    assert_eq!(fake.args(), vec!["search", "--porcelain", "inspect"]);
+    assert_eq!(fake.args(), vec!["search", "--porcelain", "--", "inspect"]);
     assert_eq!(hits.len(), 1);
 }

@@ -11,9 +11,10 @@ use neotales_ospm_core::{
     Update, UpdateSources,
 };
 
-use crate::{bound_capture, bound_status, exec_err_to_io, validate_cli_flags};
+use crate::{bound_capture, bound_status, exec_err_to_io, sanitize_stderr, validate_cli_flags};
 
 /// Failure while invoking MacPorts.
+#[non_exhaustive]
 #[derive(Debug)]
 pub enum MacPortsError {
     /// Process startup or pipe error.
@@ -88,6 +89,23 @@ impl MacPorts {
     /// Creates a native `port` [`Command`] for custom caller operations.
     pub fn command(&self) -> Command {
         Command::new(&self.executable)
+    }
+
+    /// Updates MacPorts base and synchronizes the Ports tree (`port selfupdate`).
+    ///
+    /// This is an explicit opt-in operation because it may compile or replace
+    /// the MacPorts base installation; [`UpdateSources`] runs `port sync` only.
+    pub fn selfupdate(&self) -> Result<(), MacPortsError> {
+        let output = bound_status(
+            self.command()
+                .arg("selfupdate")
+                .stdin(Stdio::inherit())
+                .stdout(Stdio::inherit())
+                .stderr(Stdio::piped()),
+        )
+        .exec()
+        .map_err(|err| MacPortsError::Io(exec_err_to_io(err)))?;
+        check(output)
     }
 
     fn run_pkg(
@@ -180,7 +198,7 @@ impl UpdateSources for MacPorts {
         validate_flags(&options.flags)?;
         let output = bound_status(
             self.command()
-                .arg("selfupdate")
+                .arg("sync")
                 .args(&options.flags)
                 .stdin(Stdio::inherit())
                 .stdout(Stdio::inherit())
@@ -400,7 +418,7 @@ fn check(output: Output) -> Result<(), MacPortsError> {
     } else {
         Err(MacPortsError::CommandFailed {
             status: output.status,
-            stderr: output.stderr,
+            stderr: sanitize_stderr(&output.stderr),
         })
     }
 }
@@ -409,7 +427,7 @@ fn check_capture(output: Output) -> Result<String, MacPortsError> {
     if !output.status.success() {
         return Err(MacPortsError::CommandFailed {
             status: output.status,
-            stderr: output.stderr,
+            stderr: sanitize_stderr(&output.stderr),
         });
     }
     String::from_utf8(output.stdout).map_err(|_| MacPortsError::CommandFailed {

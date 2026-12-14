@@ -11,7 +11,7 @@ use std::process::{ExitStatus, Stdio};
 use neotales_exec::{Command, Output};
 use neotales_ospm_core::Package;
 
-use crate::{bound_capture, bound_status, exec_err_to_io};
+use crate::{bound_capture, bound_status, exec_err_to_io, sanitize_stderr};
 
 const DEFAULT_PORTS_DIR: &str = "/usr/ports";
 
@@ -86,6 +86,7 @@ fn valid_segment(seg: &str) -> bool {
 }
 
 /// Failure while invoking FreeBSD Ports (`make`) or `pkg`.
+#[non_exhaustive]
 #[derive(Debug)]
 pub enum PortsError {
     /// Process startup or pipe error.
@@ -254,7 +255,7 @@ impl FreeBsdPorts {
     pub fn is_installed(&self, origin: &PortOrigin) -> Result<bool, PortsError> {
         let output = bound_capture(
             Command::new(&self.pkg_executable)
-                .args(["info", "-ao", origin.as_str()])
+                .args(["info", "-ao", "--", origin.as_str()])
                 .env("LC_ALL", "C")
                 .stdin(Stdio::null()),
         )
@@ -284,6 +285,7 @@ impl FreeBsdPorts {
             self.command()
                 .arg("-C")
                 .arg(&self.ports_dir)
+                .arg("--")
                 .arg("quicksearch")
                 .arg(format!("key={query}"))
                 .env("LC_ALL", "C")
@@ -386,7 +388,7 @@ fn check(output: Output) -> Result<(), PortsError> {
     } else {
         Err(PortsError::CommandFailed {
             status: output.status,
-            stderr: output.stderr,
+            stderr: sanitize_stderr(&output.stderr),
         })
     }
 }
@@ -395,7 +397,7 @@ fn check_capture(output: Output) -> Result<String, PortsError> {
     if !output.status.success() {
         return Err(PortsError::CommandFailed {
             status: output.status,
-            stderr: output.stderr,
+            stderr: sanitize_stderr(&output.stderr),
         });
     }
     String::from_utf8(output.stdout).map_err(|_| PortsError::CommandFailed {

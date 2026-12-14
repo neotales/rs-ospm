@@ -219,7 +219,7 @@ impl Npm {
         if let Some(limit) = limit {
             command = command.arg(format!("--searchlimit={limit}"));
         }
-        command.args(flags).arg(query)
+        command.args(flags).arg("--").arg(query)
     }
 
     /// Installs one package into the global prefix.
@@ -253,7 +253,7 @@ impl Npm {
         if !self.allow_scripts {
             command = command.arg("--ignore-scripts");
         }
-        command = command.arg(package.argument());
+        command = command.arg("--").arg(package.argument());
         run_status(command)
     }
 
@@ -285,6 +285,7 @@ impl Npm {
             .with_prefix_arg(self.command().args(["uninstall", "--global"]))
             .args(&flags)
             .args(["--no-audit", "--no-fund", "--progress=false"])
+            .arg("--")
             .arg(package.name());
         run_status(command)
     }
@@ -505,6 +506,7 @@ impl NpmPackage {
 }
 
 /// A name or version that this provider will not pass to npm.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum InvalidPackageSpec {
     /// The name is empty, too long, or not `name` or `@scope/name` using URL-safe characters.
@@ -529,6 +531,7 @@ impl fmt::Display for InvalidPackageSpec {
 impl Error for InvalidPackageSpec {}
 
 /// Failure invoking npm.
+#[non_exhaustive]
 #[derive(Debug)]
 pub enum NpmError {
     /// The process could not be started or its output could not be read.

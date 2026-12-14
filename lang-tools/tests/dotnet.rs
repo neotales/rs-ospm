@@ -86,7 +86,7 @@ dotnet-ef       9.0.1        dotnet-ef
     retry(|| dt.install(&pkg)).unwrap();
     assert_eq!(
         fake.args(),
-        vec!["tool", "install", "--global", "dotnetsay"]
+        vec!["tool", "install", "--global", "--", "dotnetsay"]
     );
 
     retry(|| dt.install_version(&pkg, "2.1.7")).unwrap();
@@ -98,17 +98,21 @@ dotnet-ef       9.0.1        dotnet-ef
             "--global",
             "--version",
             "2.1.7",
+            "--",
             "dotnetsay"
         ]
     );
 
     retry(|| dt.update(&pkg)).unwrap();
-    assert_eq!(fake.args(), vec!["tool", "update", "--global", "dotnetsay"]);
+    assert_eq!(
+        fake.args(),
+        vec!["tool", "update", "--global", "--", "dotnetsay"]
+    );
 
     retry(|| dt.remove(&pkg)).unwrap();
     assert_eq!(
         fake.args(),
-        vec!["tool", "uninstall", "--global", "dotnetsay"]
+        vec!["tool", "uninstall", "--global", "--", "dotnetsay"]
     );
 
     let listed = retry(|| dt.list("", &QueryOptions::default())).unwrap();
@@ -129,6 +133,7 @@ dotnet-ef       9.0.1        dotnet-ef
             "install",
             "--tool-path",
             custom_dir.to_str().unwrap(),
+            "--",
             "dotnetsay"
         ]
     );
@@ -145,7 +150,7 @@ dotnetsay       2.1.7               dotnet       100000
     let hits = retry(|| dt_search.search("dotnetsay", &opts)).unwrap();
     assert_eq!(
         fake_search.args(),
-        vec!["tool", "search", "dotnetsay", "--take", "25"]
+        vec!["tool", "search", "--take", "25", "--", "dotnetsay"]
     );
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].version, "2.1.7");

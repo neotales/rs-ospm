@@ -1,0 +1,308 @@
+//! Offline process integration tests for `neotales-ospm-unix::freebsd_pkg`.
+#![cfg(feature = "freebsd-pkg")]
+#![cfg(unix)]
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use neotales_ospm_core::{
+    ActionOptions, Install, IsInstalled, List, PackageName, QueryOptions, Remove, Search, Update,
+    UpdateSources,
+};
+use neotales_ospm_unix::freebsd_pkg::{FreebsdPkg, FreebsdPkgError};
+
+static NEXT: AtomicU64 = AtomicU64::new(0);
+
+struct FakeBin {
+    dir: PathBuf,
+    exe: PathBuf,
+}
+
+impl FakeBin {
+    fn new(stdout: &str, stderr: &str, code: i32) -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "ospm-pkg-{}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("pkg");
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$0.args\"\ncat \"$0.stdout\"\ncat \"$0.stderr\" >&2\nexit {code}\n"
+        );
+        fs::write(&exe, script).unwrap();
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(dir.join("pkg.stdout"), stdout).unwrap();
+        fs::write(dir.join("pkg.stderr"), stderr).unwrap();
+        Self { dir, exe }
+    }
+
+    fn path(&self) -> &Path {
+        &self.exe
+    }
+
+    fn args(&self) -> Vec<String> {
+        fs::read_to_string(format!("{}.args", self.exe.display()))
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+}
+
+impl Drop for FakeBin {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn retry<T>(mut f: impl FnMut() -> Result<T, FreebsdPkgError>) -> Result<T, FreebsdPkgError> {
+    for attempt in 0..20 {
+        match f() {
+            Err(FreebsdPkgError::Io(e)) if e.raw_os_error() == Some(26) && attempt < 19 => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            res => return res,
+        }
+    }
+    unreachable!()
+}
+
+#[test]
+fn freebsd_pkg_lifecycle_and_argument_vectors() {
+    let fake = FakeBin::new("", "", 0);
+    let pkg = FreebsdPkg::with_executable(fake.path());
+    let name = PackageName::new("ripgrep").unwrap();
+
+    retry(|| pkg.install(&name)).unwrap();
+    assert_eq!(fake.args(), vec!["install", "--", "ripgrep"]);
+
+    retry(|| pkg.remove(&name)).unwrap();
+    assert_eq!(fake.args(), vec!["delete", "--", "ripgrep"]);
+
+    retry(|| pkg.update(&name)).unwrap();
+    assert_eq!(fake.args(), vec!["upgrade", "--", "ripgrep"]);
+
+    retry(|| pkg.update_sources()).unwrap();
+    assert_eq!(fake.args(), vec!["update"]);
+
+    let yes = FreebsdPkg::with_executable(fake.path()).with_assume_yes(true);
+    retry(|| yes.install(&name)).unwrap();
+    assert_eq!(fake.args(), vec!["install", "-y", "--", "ripgrep"]);
+    retry(|| yes.remove(&name)).unwrap();
+    assert_eq!(fake.args(), vec!["delete", "-y", "--", "ripgrep"]);
+    retry(|| yes.update(&name)).unwrap();
+    assert_eq!(fake.args(), vec!["upgrade", "-y", "--", "ripgrep"]);
+
+    retry(|| yes.install_with_options(&name, &ActionOptions::new().with_flag("-f"))).unwrap();
+    assert_eq!(fake.args(), vec!["install", "-y", "-f", "--", "ripgrep"]);
+}
+
+#[test]
+fn freebsd_pkg_accessors_rootdir_and_sudo_command() {
+    let pkg = FreebsdPkg::new()
+        .with_rootdir("/alt/root")
+        .with_assume_yes(true)
+        .with_timeout(Duration::from_secs(5))
+        .with_sudo(true);
+    assert_eq!(pkg.executable(), Path::new("pkg"));
+    assert_eq!(pkg.rootdir(), Some(Path::new("/alt/root")));
+    assert!(pkg.assume_yes());
+    assert!(pkg.sudo());
+    assert_eq!(pkg.timeout(), Duration::from_secs(5));
+    let command = pkg.command();
+    assert_eq!(command.get_program(), "sudo");
+    let args: Vec<_> = command.get_args().collect();
+    assert_eq!(
+        args,
+        vec![
+            std::ffi::OsStr::new("--"),
+            std::ffi::OsStr::new("pkg"),
+            std::ffi::OsStr::new("--rootdir"),
+            std::ffi::OsStr::new("/alt/root"),
+        ]
+    );
+
+    let fake = FakeBin::new("ripgrep\t14.1.0\n", "", 0);
+    let rooted = FreebsdPkg::with_executable(fake.path()).with_rootdir("/alt/root");
+    let listed = retry(|| rooted.list("", &QueryOptions::default())).unwrap();
+    assert_eq!(
+        fake.args(),
+        vec!["--rootdir", "/alt/root", "query", "%n\t%v"]
+    );
+    assert_eq!(listed.len(), 1);
+}
+
+#[test]
+fn freebsd_pkg_query_list_is_installed_search_and_filters() {
+    let fake = FakeBin::new(
+        "ripgrep\t14.1.0\n\
+         git\t2.45.0\n",
+        "",
+        0,
+    );
+    let pkg = FreebsdPkg::with_executable(fake.path());
+    let name = PackageName::new("ripgrep").unwrap();
+
+    let listed = retry(|| pkg.list("", &QueryOptions::default())).unwrap();
+    assert_eq!(fake.args(), vec!["query", "%n\t%v"]);
+    assert_eq!(listed.len(), 2);
+    assert_eq!(listed[0].name, "ripgrep");
+    assert_eq!(listed[0].version, "14.1.0");
+    assert!(retry(|| pkg.is_installed(&name)).unwrap());
+    let missing = PackageName::new("nope").unwrap();
+    assert!(!retry(|| pkg.is_installed(&missing)).unwrap());
+
+    let exact = retry(|| pkg.list("", &QueryOptions::new().with_version("14.1.0"))).unwrap();
+    assert_eq!(exact.len(), 1);
+    assert_eq!(exact[0].name, "ripgrep");
+    let none = retry(|| pkg.list("", &QueryOptions::new().with_version("9.9.9"))).unwrap();
+    assert!(none.is_empty());
+    let filtered = retry(|| pkg.list("rip", &QueryOptions::default())).unwrap();
+    assert_eq!(filtered.len(), 1);
+
+    let search_fake = FakeBin::new(
+        "ripgrep\t14.1.0\n\
+         ripgrep-all\t0.10.6\n",
+        "",
+        0,
+    );
+    let searcher = FreebsdPkg::with_executable(search_fake.path());
+    let hits = retry(|| searcher.search("ripgrep", &QueryOptions::default())).unwrap();
+    assert_eq!(
+        search_fake.args(),
+        vec!["rquery", "-U", "%n\t%v", "--", "ripgrep"]
+    );
+    assert_eq!(hits.len(), 2);
+    assert_eq!(hits[0].name, "ripgrep");
+    assert_eq!(hits[1].version, "0.10.6");
+    let versioned =
+        retry(|| searcher.search("ripgrep", &QueryOptions::new().with_version("0.10.6"))).unwrap();
+    assert_eq!(versioned.len(), 1);
+
+    let search_style = FakeBin::new(
+        "ripgrep-14.1.0        Fast line-oriented search tool\n",
+        "",
+        0,
+    );
+    let search_style_pkg = FreebsdPkg::with_executable(search_style.path());
+    let hits = retry(|| search_style_pkg.search("Fast", &QueryOptions::default())).unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].name, "ripgrep");
+    assert_eq!(
+        hits[0].metadata["description"],
+        "Fast line-oriented search tool"
+    );
+}
+
+#[test]
+fn freebsd_pkg_rejects_unsafe_inputs_and_redacts_stderr() {
+    let fake = FakeBin::new(
+        "",
+        "download failed from https://user:secret@pkg.freebsd.org/catalog\n",
+        1,
+    );
+    let pkg = FreebsdPkg::with_executable(fake.path());
+    let name = PackageName::new("curl").unwrap();
+
+    assert!(matches!(
+        pkg.search("", &QueryOptions::default()),
+        Err(FreebsdPkgError::InvalidQuery)
+    ));
+    for bad in [
+        "   ", "-flag", "/switch", " curl", "curl ", "curl;rm", "a(b)",
+    ] {
+        assert!(
+            matches!(
+                pkg.search(bad, &QueryOptions::default()),
+                Err(FreebsdPkgError::InvalidQuery)
+            ),
+            "accepted search query {bad:?}"
+        );
+        assert!(
+            matches!(
+                pkg.list(bad, &QueryOptions::default()),
+                Err(FreebsdPkgError::InvalidQuery)
+            ),
+            "accepted list query {bad:?}"
+        );
+    }
+    for bad_flag in [
+        "   ",
+        " flag",
+        "flag",
+        "/flag",
+        "-",
+        "--",
+        "--bad&flag",
+        "--bad(flag)",
+        "--bad;flag",
+    ] {
+        assert!(
+            matches!(
+                pkg.list("", &QueryOptions::new().with_flag(bad_flag)),
+                Err(FreebsdPkgError::InvalidQuery)
+            ),
+            "accepted list flag {bad_flag:?}"
+        );
+        assert!(
+            matches!(
+                pkg.install_with_options(&name, &ActionOptions::new().with_flag(bad_flag)),
+                Err(FreebsdPkgError::InvalidQuery)
+            ),
+            "accepted install flag {bad_flag:?}"
+        );
+    }
+    assert!(matches!(
+        pkg.install_with_options(&name, &ActionOptions::new().with_version("1.0")),
+        Err(FreebsdPkgError::UnsupportedOption(_))
+    ));
+    let extra = QueryOptions::new().with_extra("unknown", Box::new(true));
+    assert!(matches!(
+        pkg.list("", &extra),
+        Err(FreebsdPkgError::UnsupportedOption(key)) if key == "unknown"
+    ));
+    assert!(matches!(
+        pkg.search("curl", &extra),
+        Err(FreebsdPkgError::UnsupportedOption(key)) if key == "unknown"
+    ));
+    let action_extra = ActionOptions::new().with_extra("unknown", Box::new(true));
+    assert!(matches!(
+        pkg.install_with_options(&name, &action_extra),
+        Err(FreebsdPkgError::UnsupportedOption(key)) if key == "unknown"
+    ));
+
+    match retry(|| pkg.install(&name)) {
+        Err(FreebsdPkgError::CommandFailed { stderr, .. }) => {
+            let text = String::from_utf8_lossy(&stderr);
+            assert!(!text.contains("secret"));
+            assert!(text.contains("[REDACTED]@pkg.freebsd.org"));
+        }
+        other => panic!("expected CommandFailed, got {other:?}"),
+    }
+}
+
+#[test]
+fn freebsd_pkg_timeout_bounds_execution() {
+    let fake = FakeBin::new("", "", 0);
+    fs::write(fake.path(), "#!/bin/sh\nsleep 2\n").unwrap();
+    fs::set_permissions(fake.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let pkg = FreebsdPkg::with_executable(fake.path()).with_timeout(Duration::from_millis(150));
+    let name = PackageName::new("ripgrep").unwrap();
+    match pkg.install(&name) {
+        Err(FreebsdPkgError::Io(error)) => {
+            assert!(
+                error.to_string().contains("timed out"),
+                "unexpected error: {error}"
+            );
+        }
+        other => panic!("expected timeout Io error, got {other:?}"),
+    }
+}

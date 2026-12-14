@@ -21,6 +21,7 @@ use crate::{
 };
 
 /// Failure while invoking `pipx`.
+#[non_exhaustive]
 #[derive(Debug)]
 pub enum PipxError {
     /// Process startup or pipe error.

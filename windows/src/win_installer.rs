@@ -5,14 +5,15 @@ use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, Write};
 #[cfg(feature = "installers-https")]
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 #[cfg(feature = "installers-https")]
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use neotales_exec::{Command, Output};
+use neotales_ospm_core::{is_localhost_hostname, is_non_global_ip, sanitize_stderr};
 
 #[cfg(feature = "installers-https")]
 use reqwest::StatusCode;
@@ -21,7 +22,6 @@ use reqwest::blocking::Client;
 #[cfg(feature = "installers-https")]
 use reqwest::redirect::Policy;
 use sha2::{Digest, Sha256};
-#[cfg(feature = "installers-https")]
 use tempfile::TempDir;
 use zip::ZipArchive;
 
@@ -37,6 +37,7 @@ const DEFAULT_INSTALLER_TIMEOUT: Duration = Duration::from_secs(900);
 const MAX_REDIRECTS: usize = 10;
 
 /// Supported Windows installer package and bootstrapper formats.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum InstallerKind {
     /// Windows Installer database (`.msi`).
@@ -73,6 +74,7 @@ pub fn detect_kind_from_path(path: &Path) -> Option<InstallerKind> {
 }
 
 /// Desired installation privilege/user scope.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum InstallScope {
     /// Let the installer decide its authored default scope.
@@ -85,6 +87,7 @@ pub enum InstallScope {
 }
 
 /// Configuration required when running in [`InstallMode::Portable`].
+#[non_exhaustive]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PortableConfig {
     /// Destination directory where portable files should be unpacked or installed.
@@ -110,9 +113,38 @@ impl PortableConfig {
             extra_args: Vec::new(),
         }
     }
+
+    /// Sets [`Self::allow_archive_extraction`].
+    pub fn with_allow_archive_extraction(mut self, allow: bool) -> Self {
+        self.allow_archive_extraction = allow;
+        self
+    }
+
+    /// Sets [`Self::keep_installer_copy`].
+    pub fn with_keep_installer_copy(mut self, keep: bool) -> Self {
+        self.keep_installer_copy = keep;
+        self
+    }
+
+    /// Sets [`Self::external_unpacker`].
+    pub fn with_external_unpacker(mut self, unpacker: impl Into<PathBuf>) -> Self {
+        self.external_unpacker = Some(unpacker.into());
+        self
+    }
+
+    /// Sets [`Self::extra_args`].
+    pub fn with_extra_args<I, S>(mut self, args: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.extra_args = args.into_iter().map(Into::into).collect();
+        self
+    }
 }
 
 /// Standard system/user install vs isolated portable installation/extraction.
+#[non_exhaustive]
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub enum InstallMode {
     /// Normal silent install using the installer's native database/registration flow.
@@ -123,6 +155,7 @@ pub enum InstallMode {
 }
 
 /// Request parameters controlling silent install, target directories, exit codes, and tooling.
+#[non_exhaustive]
 #[derive(Clone, Debug)]
 pub struct InstallRequest {
     /// Format of the installer artifact.
@@ -214,20 +247,80 @@ impl InstallRequest {
         self.properties.insert(key.into(), value.into());
         self
     }
+
+    /// Sets [`Self::silent_args`].
+    pub fn with_silent_args<I, S>(mut self, args: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.silent_args = args.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Controls `-AllowUnsigned` for MSIX/AppX installs.
+    pub fn with_allow_unsigned_appx(mut self, allow: bool) -> Self {
+        self.allow_unsigned_appx = allow;
+        self
+    }
+
+    /// Sets [`Self::extra_success_codes`].
+    pub fn with_extra_success_codes<I>(mut self, codes: I) -> Self
+    where
+        I: IntoIterator<Item = i32>,
+    {
+        self.extra_success_codes = codes.into_iter().collect();
+        self
+    }
+
+    /// Sets [`Self::extra_reboot_codes`].
+    pub fn with_extra_reboot_codes<I>(mut self, codes: I) -> Self
+    where
+        I: IntoIterator<Item = i32>,
+    {
+        self.extra_reboot_codes = codes.into_iter().collect();
+        self
+    }
+
+    /// Sets [`Self::msiexec_executable`].
+    pub fn with_msiexec_executable(mut self, executable: impl Into<PathBuf>) -> Self {
+        self.msiexec_executable = Some(executable.into());
+        self
+    }
+
+    /// Sets [`Self::powershell_executable`].
+    pub fn with_powershell_executable(mut self, executable: impl Into<PathBuf>) -> Self {
+        self.powershell_executable = Some(executable.into());
+        self
+    }
+
+    /// Sets [`Self::max_download_bytes`].
+    pub fn with_max_download_bytes(mut self, limit: u64) -> Self {
+        self.max_download_bytes = limit;
+        self
+    }
+
+    /// Sets [`Self::max_extract_bytes`].
+    pub fn with_max_extract_bytes(mut self, limit: u64) -> Self {
+        self.max_extract_bytes = limit;
+        self
+    }
 }
 
 /// Successful installer exit classification.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ExitOutcome {
     /// Completed cleanly (`0`).
     Success,
-    /// Succeeded, but a reboot is pending (`3010` or Inno `8`).
+    /// Succeeded, but a reboot is pending (`3010`).
     RebootRequired,
     /// Succeeded and the installer initiated a system restart (`1641`).
     RebootInitiated,
 }
 
 /// Detailed result returned after running or extracting a Windows installer.
+#[non_exhaustive]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct InstallOutcome {
     /// Installer format that ran.
@@ -245,6 +338,7 @@ pub struct InstallOutcome {
 }
 
 /// Planned non-shell process command ready for inspection or execution.
+#[non_exhaustive]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PlannedCommand {
     /// Program to execute directly (never a shell).
@@ -256,6 +350,7 @@ pub struct PlannedCommand {
 }
 
 /// Failure planning, downloading, verifying, extracting, or running a Windows installer.
+#[non_exhaustive]
 #[derive(Debug)]
 pub enum Error {
     /// Invalid URL, SHA-256, path, property name/value, or configuration.
@@ -577,7 +672,7 @@ pub fn plan_install(
                     "MSIX/AppX standard installs do not accept a custom target_dir".to_owned(),
                 ));
             }
-            if inst_str.contains(['*', '?']) {
+            if inst_str.contains(['*', '?', '[', ']']) {
                 return Err(Error::Invalid("wildcard characters in MSIX/AppX path"));
             }
             let pkg_b64 = encode_base64(inst_str.as_bytes());
@@ -784,12 +879,35 @@ fn push_msi_properties_and_log(args: &mut Vec<String>, req: &InstallRequest) -> 
 }
 
 /// Plans uninstallation of an MSI product code (`{GUID}`) or `.msi` path.
+///
+/// Leading `/` or `-` switches and inputs that are neither a braced product-code
+/// GUID nor a `.msi` file path are rejected.
 pub fn plan_uninstall_msi(
     msi_or_product_code: &str,
     log_file: Option<&Path>,
     msiexec_executable: Option<&Path>,
 ) -> Result<PlannedCommand, Error> {
+    if msi_or_product_code.is_empty() || msi_or_product_code.starts_with(['/', '-']) {
+        return Err(Error::Invalid(
+            "uninstall target must be an MSI product code GUID or .msi path",
+        ));
+    }
     validate_safe_text(msi_or_product_code, "unsafe characters in uninstall target")?;
+    if msi_or_product_code.starts_with('{') {
+        if !is_product_code_guid(msi_or_product_code) {
+            return Err(Error::Invalid("invalid MSI product code GUID"));
+        }
+    } else {
+        let is_msi_path = Path::new(msi_or_product_code)
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("msi"));
+        if !is_msi_path {
+            return Err(Error::Invalid(
+                "uninstall target must be an MSI product code GUID or .msi path",
+            ));
+        }
+    }
     let mut args = vec![
         "/x".to_owned(),
         msi_or_product_code.to_owned(),
@@ -809,6 +927,21 @@ pub fn plan_uninstall_msi(
         args,
         nsis_raw_target_dir: None,
     })
+}
+
+fn is_product_code_guid(value: &str) -> bool {
+    let Some(inner) = value
+        .strip_prefix('{')
+        .and_then(|rest| rest.strip_suffix('}'))
+    else {
+        return false;
+    };
+    let parts: Vec<&str> = inner.split('-').collect();
+    let expected_lengths = [8usize, 4, 4, 4, 12];
+    parts.len() == expected_lengths.len()
+        && parts.iter().zip(expected_lengths).all(|(part, len)| {
+            part.len() == len && part.bytes().all(|byte| byte.is_ascii_hexdigit())
+        })
 }
 
 /// Plans silent uninstallation of a WiX Burn bootstrapper.
@@ -851,6 +984,7 @@ pub fn classify_exit_code(
     extra_reboot: &[i32],
     stderr: Vec<u8>,
 ) -> Result<ExitOutcome, Error> {
+    let stderr = sanitize_stderr(&String::from_utf8_lossy(&stderr)).into_bytes();
     if extra_success.contains(&code) {
         return Ok(ExitOutcome::Success);
     }
@@ -876,7 +1010,11 @@ pub fn classify_exit_code(
         },
         InstallerKind::InnoSetup => match code {
             0 => Ok(ExitOutcome::Success),
-            8 => Ok(ExitOutcome::RebootRequired),
+            8 => Err(Error::FatalInstallError {
+                code,
+                detail: "Inno Setup cannot proceed until the system is restarted; restart Windows and retry the installation",
+                stderr,
+            }),
             2 | 5 => Err(Error::UserCancelled(code)),
             1 => Err(Error::FatalInstallError {
                 code,
@@ -990,12 +1128,23 @@ impl WinInstaller {
     }
 
     /// Verifies a local installer artifact against `expected_sha256` and installs/extracts per `req`.
+    ///
+    /// `installer_path` must be absolute. The verified bytes are staged from the
+    /// already-opened, hash-verified file handle into a private temporary
+    /// directory before any external process is started, so the executed path is
+    /// never the original caller-supplied path and cannot be swapped after
+    /// verification. Portable extraction writes files incrementally; if it fails
+    /// partway, files already written to the target directory remain and the
+    /// caller should treat the target as partially populated.
     pub fn install_local(
         &self,
         installer_path: &Path,
         expected_sha256: &str,
         req: &InstallRequest,
     ) -> Result<InstallOutcome, Error> {
+        if !installer_path.is_absolute() {
+            return Err(Error::Invalid("installer path must be an absolute path"));
+        }
         let expected = validate_sha256_hex(expected_sha256)?;
         let verified_file = verify_file_sha256(installer_path, &expected)?;
         self.execute_verified(installer_path, Some(verified_file), req)
@@ -1026,10 +1175,11 @@ impl WinInstaller {
                 {
                     let mut src = file;
                     src.rewind().map_err(Error::Io)?;
+                    let dst_path = prepare_safe_file_target(&cfg.target_dir, Path::new(name))?;
                     let mut dst = OpenOptions::new()
                         .write(true)
                         .create_new(true)
-                        .open(cfg.target_dir.join(name))
+                        .open(dst_path)
                         .map_err(Error::Io)?;
                     let limit = req.max_download_bytes;
                     let mut limited = (&mut src).take(limit.saturating_add(1));
@@ -1047,8 +1197,33 @@ impl WinInstaller {
                     extracted_files: count,
                 })
             }
-            Some(cmd_plan) => {
-                drop(verified_file);
+            Some(_) => {
+                let staging = TempDir::new().map_err(Error::Io)?;
+                let staged_path = staging
+                    .path()
+                    .join(staged_installer_filename(installer_path, req.kind));
+                let mut source = verified_file
+                    .take()
+                    .ok_or(Error::Invalid("verified installer handle is unavailable"))?;
+                source.rewind().map_err(Error::Io)?;
+                let mut staged = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&staged_path)
+                    .map_err(Error::Io)?;
+                io::copy(&mut source, &mut staged).map_err(Error::Io)?;
+                staged.sync_all().map_err(Error::Io)?;
+                drop(staged);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let mode = source.metadata().map_err(Error::Io)?.permissions().mode() & 0o777;
+                    fs::set_permissions(&staged_path, fs::Permissions::from_mode(mode))
+                        .map_err(Error::Io)?;
+                }
+                let cmd_plan = plan_install(&staged_path, req)?.ok_or(Error::Invalid(
+                    "installer staging did not produce a command",
+                ))?;
                 let output = run_planned(&cmd_plan)?;
                 let code = output.status.code().unwrap_or(-1);
                 let exit_outcome = classify_exit_code(
@@ -1062,6 +1237,7 @@ impl WinInstaller {
                     InstallMode::Portable(cfg) => (true, Some(cfg.target_dir.clone())),
                     InstallMode::Standard => (false, req.target_dir.clone()),
                 };
+                drop(staging);
                 Ok(InstallOutcome {
                     kind: req.kind,
                     mode_portable,
@@ -1075,6 +1251,30 @@ impl WinInstaller {
     }
 }
 
+fn staged_installer_filename(installer_path: &Path, kind: InstallerKind) -> String {
+    if let Some(ext) = installer_path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .filter(|ext| {
+            !ext.is_empty()
+                && ext.len() <= 16
+                && ext.bytes().all(|byte| byte.is_ascii_alphanumeric())
+        })
+    {
+        return format!("installer.{}", ext.to_ascii_lowercase());
+    }
+    match kind {
+        InstallerKind::Msi => "installer.msi".to_owned(),
+        InstallerKind::Msix => "installer.msix".to_owned(),
+        InstallerKind::Appx => "installer.appx".to_owned(),
+        InstallerKind::Squirrel => "installer.nupkg".to_owned(),
+        InstallerKind::Nsis
+        | InstallerKind::InnoSetup
+        | InstallerKind::WixBurn
+        | InstallerKind::CustomExe => "installer.exe".to_owned(),
+    }
+}
+
 #[cfg(feature = "installers-https")]
 fn shared_https_client() -> Result<&'static Client, Error> {
     static CLIENT: OnceLock<Result<Client, String>> = OnceLock::new();
@@ -1084,41 +1284,6 @@ fn shared_https_client() -> Result<&'static Client, Error> {
         Ok(client) => Ok(client),
         Err(msg) => Err(Error::Io(io::Error::other(msg.clone()))),
     }
-}
-
-#[cfg(feature = "installers-https")]
-fn is_forbidden_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => is_forbidden_v4(v4),
-        IpAddr::V6(v6) => {
-            if let Some(mapped) = v6.to_ipv4_mapped() {
-                return is_forbidden_v4(mapped);
-            }
-            let segs = v6.segments();
-            v6.is_loopback()
-                || v6.is_unspecified()
-                || v6.is_multicast()
-                || (segs[0] & 0xfe00) == 0xfc00
-                || (segs[0] & 0xffc0) == 0xfe80
-                || (segs[0] == 0x2001 && segs[1] == 0x0db8)
-        }
-    }
-}
-
-#[cfg(feature = "installers-https")]
-fn is_forbidden_v4(v4: Ipv4Addr) -> bool {
-    let o = v4.octets();
-    v4.is_loopback()
-        || v4.is_private()
-        || v4.is_link_local()
-        || v4.is_broadcast()
-        || v4.is_multicast()
-        || v4.is_unspecified()
-        || (o[0] == 100 && (64..=127).contains(&o[1]))
-        || (o[0] == 192 && o[1] == 0 && o[2] == 2)
-        || (o[0] == 198 && o[1] == 51 && o[2] == 100)
-        || (o[0] == 203 && o[1] == 0 && o[2] == 113)
-        || o[0] == 0
 }
 
 #[cfg(feature = "installers-https")]
@@ -1138,9 +1303,52 @@ fn validate_https_url(url: &reqwest::Url) -> bool {
         .and_then(|s| s.strip_suffix(']'))
         .unwrap_or(host);
     if let Ok(ip) = bare.parse::<IpAddr>() {
-        return !is_forbidden_ip(ip);
+        return !is_non_global_ip(ip);
     }
-    !host.eq_ignore_ascii_case("localhost") && !host.to_ascii_lowercase().ends_with(".localhost")
+    !is_localhost_hostname(host)
+}
+
+#[cfg(feature = "installers-https")]
+#[derive(Debug, Clone, Copy)]
+struct GlobalOnlyResolver;
+
+#[cfg(feature = "installers-https")]
+fn validate_resolved_addrs(addrs: Vec<SocketAddr>) -> io::Result<Vec<SocketAddr>> {
+    if addrs.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "host resolved to no addresses",
+        ));
+    }
+    if addrs.iter().any(|addr| is_non_global_ip(addr.ip())) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "host resolved to a non-global address",
+        ));
+    }
+    Ok(addrs)
+}
+
+#[cfg(feature = "installers-https")]
+fn resolve_global_addrs(host: &str) -> io::Result<reqwest::dns::Addrs> {
+    if host.is_empty() || is_localhost_hostname(host) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "resolution blocked for a local hostname",
+        ));
+    }
+    let addrs: Vec<SocketAddr> = (host, 0).to_socket_addrs()?.collect();
+    let addrs = validate_resolved_addrs(addrs)?;
+    Ok(Box::new(addrs.into_iter()))
+}
+
+#[cfg(feature = "installers-https")]
+impl reqwest::dns::Resolve for GlobalOnlyResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let result = resolve_global_addrs(name.as_str())
+            .map_err(|err| -> Box<dyn StdError + Send + Sync> { Box::new(err) });
+        Box::pin(std::future::ready(result))
+    }
 }
 
 #[cfg(feature = "installers-https")]
@@ -1157,6 +1365,7 @@ fn build_https_client(timeout: Duration) -> Result<Client, Error> {
         .connect_timeout(Duration::from_secs(30))
         .timeout(timeout)
         .redirect(policy)
+        .dns_resolver(Arc::new(GlobalOnlyResolver))
         .build()
         .map_err(|e| Error::Http(e.without_url()))
 }
@@ -1317,13 +1526,19 @@ fn is_unsafe_archive_segment(segment: &str) -> bool {
         || is_windows_reserved_stem(segment)
 }
 
+/// Extracts payload files from a portable archive into `target_dir`.
+///
+/// Rejects archives that contain zero extractable payload files. Extraction is
+/// incremental: if a later entry fails (unsafe path, symlink, size limit, or
+/// I/O error), files extracted earlier remain in `target_dir`. Callers should
+/// extract into a fresh directory or clean it on failure.
 fn extract_portable_zip(
     file: File,
     target_dir: &Path,
     kind: InstallerKind,
     max_extract_bytes: u64,
 ) -> Result<(File, usize), Error> {
-    fs::create_dir_all(target_dir).map_err(Error::Io)?;
+    ensure_safe_root(target_dir)?;
     let mut archive = ZipArchive::new(file).map_err(|e| Error::Zip(e.to_string()))?;
     if archive.len() > MAX_PORTABLE_ZIP_ENTRIES {
         return Err(Error::Zip(
@@ -1367,10 +1582,7 @@ fn extract_portable_zip(
                 mapped.display()
             )));
         }
-        let out_path = target_dir.join(&mapped);
-        if let Some(parent) = out_path.parent() {
-            fs::create_dir_all(parent).map_err(Error::Io)?;
-        }
+        let out_path = prepare_safe_file_target(target_dir, &mapped)?;
         let mut out_file = OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -1397,7 +1609,116 @@ fn extract_portable_zip(
         }
         extracted_files += 1;
     }
+    if extracted_files == 0 {
+        return Err(Error::Zip(
+            "portable archive contained no extractable payload files".to_owned(),
+        ));
+    }
     Ok((archive.into_inner(), extracted_files))
+}
+
+fn metadata_is_link(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    let reparse_point = {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    };
+    #[cfg(not(windows))]
+    let reparse_point = false;
+    meta.file_type().is_symlink() || reparse_point
+}
+
+fn ensure_safe_root(root: &Path) -> Result<(), Error> {
+    match fs::symlink_metadata(root) {
+        Ok(meta) => {
+            if metadata_is_link(&meta) {
+                return Err(Error::Zip(format!(
+                    "refusing to extract into symlink or reparse point `{}`",
+                    root.display()
+                )));
+            }
+            if !meta.is_dir() {
+                return Err(Error::Io(io::Error::new(
+                    io::ErrorKind::NotADirectory,
+                    "target directory is not a directory",
+                )));
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            fs::create_dir_all(root).map_err(Error::Io)?;
+            let meta = fs::symlink_metadata(root).map_err(Error::Io)?;
+            if metadata_is_link(&meta) || !meta.is_dir() {
+                return Err(Error::Zip(format!(
+                    "unsafe target directory `{}`",
+                    root.display()
+                )));
+            }
+            Ok(())
+        }
+        Err(err) => Err(Error::Io(err)),
+    }
+}
+
+fn prepare_safe_parent_dirs(root: &Path, relative_parent: Option<&Path>) -> Result<(), Error> {
+    ensure_safe_root(root)?;
+    let Some(parent) = relative_parent else {
+        return Ok(());
+    };
+    let mut current = root.to_path_buf();
+    for component in parent.components() {
+        match component {
+            Component::CurDir => {}
+            Component::Normal(segment) => {
+                current.push(segment);
+                match fs::symlink_metadata(&current) {
+                    Ok(meta) => {
+                        if metadata_is_link(&meta) {
+                            return Err(Error::Zip(format!(
+                                "refusing to traverse symlink or reparse point `{}`",
+                                current.display()
+                            )));
+                        }
+                        if !meta.is_dir() {
+                            return Err(Error::Io(io::Error::new(
+                                io::ErrorKind::NotADirectory,
+                                "destination parent is not a directory",
+                            )));
+                        }
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                        fs::create_dir(&current).map_err(Error::Io)?;
+                    }
+                    Err(err) => return Err(Error::Io(err)),
+                }
+            }
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(Error::Zip("unsafe relative destination path".to_owned()));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn prepare_safe_file_target(root: &Path, relative: &Path) -> Result<PathBuf, Error> {
+    let parent = relative
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty());
+    prepare_safe_parent_dirs(root, parent)?;
+    let out_path = root.join(relative);
+    match fs::symlink_metadata(&out_path) {
+        Ok(meta) if metadata_is_link(&meta) => Err(Error::Zip(format!(
+            "refusing to write through symlink or reparse point `{}`",
+            out_path.display()
+        ))),
+        Ok(_) => Err(Error::Io(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "destination file already exists",
+        ))),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(out_path),
+        Err(err) => Err(Error::Io(err)),
+    }
 }
 
 fn sanitize_relative_path(name: &str) -> Result<PathBuf, Error> {
@@ -1465,5 +1786,81 @@ fn map_portable_entry(kind: InstallerKind, rel: &Path) -> Option<PathBuf> {
             None
         }
         _ => Some(rel.to_path_buf()),
+    }
+}
+
+#[cfg(all(test, feature = "installers-https"))]
+mod https_tests {
+    use super::{GlobalOnlyResolver, validate_https_url, validate_resolved_addrs};
+    use std::net::SocketAddr;
+
+    #[test]
+    fn url_validation_uses_shared_ssrf_helpers() {
+        let bad = [
+            "https://127.0.0.1/a",
+            "https://169.254.169.254/a",
+            "https://[::1]/a",
+            "https://[::ffff:10.0.0.1]/a",
+            "https://[2001:db8::1]/a",
+            "https://localhost/a",
+            "https://localhost./a",
+            "https://sub.localhost./a",
+            "http://example.org/a",
+            "https://user:pass@example.org/a",
+        ];
+        for url in bad {
+            let parsed = reqwest::Url::parse(url).unwrap();
+            assert!(!validate_https_url(&parsed), "{url} should be rejected");
+        }
+        for url in ["https://example.org/a", "https://1.1.1.1/a"] {
+            let parsed = reqwest::Url::parse(url).unwrap();
+            assert!(validate_https_url(&parsed), "{url} should be accepted");
+        }
+    }
+
+    #[test]
+    fn resolved_address_validation_rejects_any_non_global_ip() {
+        let public: SocketAddr = "1.1.1.1:443".parse().unwrap();
+        assert_eq!(validate_resolved_addrs(vec![public]).unwrap(), vec![public]);
+        for blocked in [
+            "127.0.0.1:443",
+            "10.0.0.1:443",
+            "100.64.0.1:443",
+            "192.0.2.1:443",
+            "240.0.0.1:443",
+            "[::1]:443",
+            "[2001:db8::1]:443",
+            "[fc00::1]:443",
+        ] {
+            let addr: SocketAddr = blocked.parse().unwrap();
+            assert!(
+                validate_resolved_addrs(vec![public, addr]).is_err(),
+                "{blocked} should be rejected"
+            );
+        }
+        assert!(validate_resolved_addrs(Vec::new()).is_err());
+    }
+
+    #[test]
+    fn resolver_rejects_localhost_names_without_resolution() {
+        let resolver = GlobalOnlyResolver;
+        let name: reqwest::dns::Name = "localhost.".parse().unwrap();
+        let result = reqwest::dns::Resolve::resolve(&resolver, name);
+        let resolved = futures_lite_block_on(result);
+        assert!(resolved.is_err());
+    }
+
+    fn futures_lite_block_on(
+        future: reqwest::dns::Resolving,
+    ) -> Result<reqwest::dns::Addrs, Box<dyn std::error::Error + Send + Sync>> {
+        // The resolver returns a ready future; this test only polls it once.
+        use std::task::{Context, Poll};
+        let waker = std::task::Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        let mut future = future;
+        match std::pin::Pin::as_mut(&mut future).poll(&mut cx) {
+            Poll::Ready(result) => result,
+            Poll::Pending => panic!("test resolver unexpectedly returned a pending future"),
+        }
     }
 }

@@ -257,7 +257,7 @@ fn install_formula_scopes_the_name_and_disables_upgrade() {
 
     assert_eq!(
         read_args(&executable),
-        "install\n--formula\n--no-ask\nexample-tool\n"
+        "install\n--formula\n--no-ask\n--\nexample-tool\n"
     );
     assert_safety_environment(&executable);
     assert_eq!(read_sidecar(&executable, ".install-upgrade"), "1\n");
@@ -274,7 +274,7 @@ fn install_cask_scopes_the_token_and_disables_upgrade() {
 
     assert_eq!(
         read_args(&executable),
-        "install\n--cask\n--no-ask\nexample-app\n"
+        "install\n--cask\n--no-ask\n--\nexample-app\n"
     );
     assert_safety_environment(&executable);
     assert_eq!(read_sidecar(&executable, ".install-upgrade"), "1\n");
@@ -291,7 +291,7 @@ fn uninstall_formula_disables_autoremove_and_does_not_upgrade() {
 
     assert_eq!(
         read_args(&executable),
-        "uninstall\n--formula\nexample-tool\n"
+        "uninstall\n--formula\n--\nexample-tool\n"
     );
     assert_safety_environment(&executable);
     assert_eq!(read_sidecar(&executable, ".install-upgrade"), "unset\n");
@@ -306,7 +306,10 @@ fn uninstall_cask_does_not_zap() {
 
     invoke(|| brew.uninstall_cask(&cask)).unwrap();
 
-    assert_eq!(read_args(&executable), "uninstall\n--cask\nexample-app\n");
+    assert_eq!(
+        read_args(&executable),
+        "uninstall\n--cask\n--\nexample-app\n"
+    );
     assert_safety_environment(&executable);
 }
 
@@ -321,7 +324,7 @@ fn upgrade_formula_scopes_the_name() {
 
     assert_eq!(
         read_args(&executable),
-        "upgrade\n--formula\n--no-ask\nexample/tap/tool\n"
+        "upgrade\n--formula\n--no-ask\n--\nexample/tap/tool\n"
     );
     assert_safety_environment(&executable);
     assert_eq!(read_sidecar(&executable, ".install-upgrade"), "unset\n");
@@ -338,7 +341,7 @@ fn upgrade_cask_scopes_the_token() {
 
     assert_eq!(
         read_args(&executable),
-        "upgrade\n--cask\n--no-ask\nexample/tap/app\n"
+        "upgrade\n--cask\n--no-ask\n--\nexample/tap/app\n"
     );
     assert_safety_environment(&executable);
 }
@@ -359,6 +362,41 @@ exit 7
         BrewError::Exit { status, stderr } => {
             assert_eq!(status.code(), Some(7));
             assert_eq!(stderr, b"cannot install\n");
+        }
+        error => panic!("unexpected error: {error}"),
+    }
+}
+
+#[test]
+fn flags_reject_whitespace_only_untrimmed_and_switch_like_values() {
+    let scratch = Scratch::new("bad-flags");
+    let executable = scratch.write_script(RECORD);
+    let brew = Brew::with_executable(&executable);
+    let formula = FormulaName::new("example-tool").unwrap();
+    for flag in ["   ", " --HEAD", "--HEAD ", "HEAD", "-", "--", "--bad;flag"] {
+        assert!(
+            matches!(
+                brew.install_formula_with_flags(&formula, [flag]),
+                Err(BrewError::Io(_))
+            ),
+            "accepted flag {flag:?}"
+        );
+    }
+}
+
+#[test]
+fn failure_redacts_url_credentials_in_stderr() {
+    let scratch = Scratch::new("redact");
+    let executable = scratch.write_script(
+        "#!/bin/sh\nprintf 'fetch https://user:secret@example.org/bottle failed\\n' >&2\nexit 1\n",
+    );
+    let brew = Brew::with_executable(&executable);
+    let formula = FormulaName::new("example-tool").unwrap();
+    match invoke(|| brew.install_formula(&formula)).unwrap_err() {
+        BrewError::Exit { stderr, .. } => {
+            let text = String::from_utf8_lossy(&stderr);
+            assert!(!text.contains("secret"));
+            assert!(text.contains("[REDACTED]@example.org"));
         }
         error => panic!("unexpected error: {error}"),
     }

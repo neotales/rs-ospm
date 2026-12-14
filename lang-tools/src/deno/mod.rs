@@ -171,7 +171,7 @@ impl Deno {
         if self.allow_all {
             command = command.arg("--allow-all");
         }
-        Ok(command.args(&flags).arg(tool.argument()))
+        Ok(command.args(&flags).arg("--").arg(tool.argument()))
     }
 
     /// Creates the `deno uninstall --global` command for an executable name.
@@ -195,7 +195,7 @@ impl Deno {
         validate_cli_flags_os(&flags)
             .map_err(|msg| DenoError::Io(io::Error::new(io::ErrorKind::InvalidInput, msg)))?;
         let command = self.with_install_root_arg(self.command().args(["uninstall", "--global"]))?;
-        Ok(command.args(&flags).arg(name.as_str()))
+        Ok(command.args(&flags).arg("--").arg(name.as_str()))
     }
 
     /// Creates the `deno add` command for a project dependency.
@@ -220,6 +220,7 @@ impl Deno {
         command
             .arg("--save-exact")
             .args(flags)
+            .arg("--")
             .arg(package.specifier())
     }
 
@@ -236,6 +237,7 @@ impl Deno {
         self.project_command()
             .arg("remove")
             .args(flags)
+            .arg("--")
             .arg(name.as_str())
     }
 
@@ -548,6 +550,7 @@ pub struct InstalledExecutable {
 }
 
 /// Failure invoking Deno or inspecting an installation.
+#[non_exhaustive]
 #[derive(Debug)]
 pub enum DenoError {
     /// The process could not be started or its output could not be read.

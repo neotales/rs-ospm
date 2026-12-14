@@ -113,6 +113,25 @@ fn pipx_install_upgrade_remove_json_list_and_pep503_check() {
     assert_eq!(listed[0].version, "1.2.3");
     assert_eq!(listed[0].metadata["commands"], "my-tool, my-helper");
     assert!(retry(|| pipx.is_installed(&pkg)).unwrap());
+
+    let versioned = retry(|| pipx.list("", &QueryOptions::new().with_version("1.2.3"))).unwrap();
+    assert_eq!(versioned.len(), 1);
+    assert_eq!(versioned[0].name, "my-tool");
+    assert!(
+        retry(|| pipx.list("", &QueryOptions::new().with_version("9.9.9")))
+            .unwrap()
+            .is_empty()
+    );
+    let extra = QueryOptions::new().with_extra("unknown", Box::new(true));
+    assert!(matches!(
+        pipx.list("", &extra),
+        Err(PipxError::UnsupportedOption(key)) if key == "unknown"
+    ));
+    let action_extra = ActionOptions::new().with_extra("unknown", Box::new(true));
+    assert!(matches!(
+        pipx.install_with_options(&pkg, &action_extra),
+        Err(PipxError::UnsupportedOption(key)) if key == "unknown"
+    ));
 }
 
 #[test]

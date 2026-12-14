@@ -35,7 +35,7 @@ fn guid_layout_and_display_match_winget_idl() {
     );
     assert_eq!(
         CLSID_UNINSTALL_OPTIONS.to_string(),
-        "E1D9A11E-9F85-4D87-9C17-2B93143ADBCE"
+        "E1D9A11E-9F85-4D87-9C17-2B93143ADB8D"
     );
     assert_eq!(
         CLSID_PACKAGE_MATCH_FILTER.to_string(),

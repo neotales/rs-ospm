@@ -80,7 +80,13 @@ fn gem_operations_and_parsing() {
     retry(|| gem.install(&pkg)).unwrap();
     assert_eq!(
         fake.args(),
-        vec!["install", "--user-install", "--no-document", "colorize"]
+        vec![
+            "install",
+            "--user-install",
+            "--no-document",
+            "--",
+            "colorize"
+        ]
     );
 
     retry(|| gem.install_version(&pkg, "1.1.0")).unwrap();
@@ -92,6 +98,7 @@ fn gem_operations_and_parsing() {
             "--no-document",
             "-v",
             "1.1.0",
+            "--",
             "colorize"
         ]
     );
@@ -99,13 +106,19 @@ fn gem_operations_and_parsing() {
     retry(|| gem.update(&pkg)).unwrap();
     assert_eq!(
         fake.args(),
-        vec!["update", "--user-install", "--no-document", "colorize"]
+        vec![
+            "update",
+            "--user-install",
+            "--no-document",
+            "--",
+            "colorize"
+        ]
     );
 
     retry(|| gem.remove(&pkg)).unwrap();
     assert_eq!(
         fake.args(),
-        vec!["uninstall", "--all", "--executables", "colorize"]
+        vec!["uninstall", "--all", "--executables", "--", "colorize"]
     );
 
     let listed = retry(|| gem.list("", &QueryOptions::default())).unwrap();
@@ -115,7 +128,7 @@ fn gem_operations_and_parsing() {
     assert!(retry(|| gem.is_installed(&pkg)).unwrap());
 
     let hits = retry(|| gem.search("colorize", &QueryOptions::default())).unwrap();
-    assert_eq!(fake.args(), vec!["search", "--remote", "colorize"]);
+    assert_eq!(fake.args(), vec!["search", "--remote", "--", "colorize"]);
     assert_eq!(hits.len(), 2);
 
     let multi_fake = FakeBin::new("rake (2.0.0, default: 1.0.0)\n");

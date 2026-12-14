@@ -29,7 +29,7 @@ fn add_project_pins_exactly_and_runs_in_the_project_directory() {
 
     assert_eq!(
         fake.args(),
-        vec!["add", "--save-exact", "jsr:@example/tool@1.2.3",]
+        vec!["add", "--save-exact", "--", "jsr:@example/tool@1.2.3",]
     );
     assert_eq!(fake.cwd(), fs::canonicalize(&project).unwrap());
 }
@@ -45,7 +45,13 @@ fn add_project_passes_the_package_json_section_flag() {
     with_deno_retry(|| deno.add_project(&package(), DependencySection::Development)).unwrap();
     assert_eq!(
         fake.args(),
-        vec!["add", "--dev", "--save-exact", "jsr:@example/tool@1.2.3",]
+        vec![
+            "add",
+            "--dev",
+            "--save-exact",
+            "--",
+            "jsr:@example/tool@1.2.3",
+        ]
     );
 
     with_deno_retry(|| deno.add_project(&package(), DependencySection::Optional)).unwrap();
@@ -55,6 +61,7 @@ fn add_project_passes_the_package_json_section_flag() {
             "add",
             "--save-optional",
             "--save-exact",
+            "--",
             "jsr:@example/tool@1.2.3",
         ]
     );
@@ -71,7 +78,7 @@ fn remove_project_passes_the_package_name() {
 
     with_deno_retry(|| deno.remove_project(&name)).unwrap();
 
-    assert_eq!(fake.args(), vec!["remove", "@example/tool"]);
+    assert_eq!(fake.args(), vec!["remove", "--", "@example/tool"]);
     assert_eq!(fake.cwd(), fs::canonicalize(&project).unwrap());
 }
 

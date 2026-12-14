@@ -76,13 +76,13 @@ fn rv_tool_operations_and_parsing() {
     let pkg = PackageName::new("rubocop").unwrap();
 
     retry(|| rv.install(&pkg)).unwrap();
-    assert_eq!(fake.args(), vec!["tool", "install", "rubocop"]);
+    assert_eq!(fake.args(), vec!["tool", "install", "--", "rubocop"]);
 
     retry(|| rv.install_version(&pkg, "1.70.0")).unwrap();
-    assert_eq!(fake.args(), vec!["tool", "install", "rubocop@1.70.0"]);
+    assert_eq!(fake.args(), vec!["tool", "install", "--", "rubocop@1.70.0"]);
 
     retry(|| rv.remove(&pkg)).unwrap();
-    assert_eq!(fake.args(), vec!["tool", "uninstall", "rubocop"]);
+    assert_eq!(fake.args(), vec!["tool", "uninstall", "--", "rubocop"]);
 
     let listed = retry(|| rv.list("", &QueryOptions::default())).unwrap();
     assert_eq!(fake.args(), vec!["tool", "list", "--format", "json"]);

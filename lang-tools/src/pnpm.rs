@@ -120,7 +120,9 @@ impl Pnpm {
     {
         let flags = collect_valid_flags(flags)?;
         let mut command = self.command().arg("add").args(&flags).arg("--global");
-        command = with_exactness(command, package).arg(package.argument());
+        command = with_exactness(command, package)
+            .arg("--")
+            .arg(package.argument());
         run(command)
     }
 
@@ -145,6 +147,7 @@ impl Pnpm {
             .arg("remove")
             .args(&flags)
             .arg("--global")
+            .arg("--")
             .arg(package.as_str());
         run(command)
     }
@@ -189,7 +192,9 @@ impl Pnpm {
         if let Some(flag) = section.flag() {
             command = command.arg(flag);
         }
-        command = with_exactness(command, package).arg(package.argument());
+        command = with_exactness(command, package)
+            .arg("--")
+            .arg(package.argument());
         run(command)
     }
 
@@ -213,6 +218,7 @@ impl Pnpm {
             .project_command()
             .arg("remove")
             .args(&flags)
+            .arg("--")
             .arg(package.as_str());
         run(command)
     }
@@ -492,6 +498,7 @@ pub struct SearchOptions {
 
 /// A package name or version that cannot be passed to pnpm safely.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum InvalidPackage {
     /// The name is empty, too long, starts with a reserved character,
     /// contains an unsupported character, or has a malformed scope.
@@ -514,6 +521,7 @@ impl fmt::Display for InvalidPackage {
 impl Error for InvalidPackage {}
 
 /// Failure invoking pnpm or reading its output.
+#[non_exhaustive]
 #[derive(Debug)]
 pub enum PnpmError {
     /// The process could not be started or its output could not be read.

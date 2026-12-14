@@ -157,6 +157,7 @@ impl Bun {
         let mut command = self.command().args(["add", "--global"]);
         command = with_exactness(command, package)
             .args(&flags)
+            .arg("--")
             .arg(package.argument());
         run(command)
     }
@@ -181,6 +182,7 @@ impl Bun {
             .command()
             .args(["remove", "--global"])
             .args(&flags)
+            .arg("--")
             .arg(package.as_str());
         run(command)
     }
@@ -228,6 +230,7 @@ impl Bun {
         let mut command = self.project_command().args(["add", section.flag()]);
         command = with_exactness(command, package)
             .args(&flags)
+            .arg("--")
             .arg(package.argument());
         run(command)
     }
@@ -252,6 +255,7 @@ impl Bun {
             .project_command()
             .arg("remove")
             .args(&flags)
+            .arg("--")
             .arg(package.as_str());
         run(command)
     }
@@ -513,6 +517,7 @@ impl DeclaredDependencies {
 
 /// A package name or version that cannot be passed to Bun safely.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum InvalidPackage {
     /// The name is empty, too long, starts with a reserved character,
     /// contains an unsupported character, or has a malformed scope.
@@ -535,6 +540,7 @@ impl fmt::Display for InvalidPackage {
 impl Error for InvalidPackage {}
 
 /// Failure invoking Bun or reading its output.
+#[non_exhaustive]
 #[derive(Debug)]
 pub enum BunError {
     /// The process could not be started or its output could not be read.
