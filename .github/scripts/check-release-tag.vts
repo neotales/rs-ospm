@@ -1,0 +1,147 @@
+#!/usr/bin/env vjs
+// Verify TAG matches `v<version>` for every publishable workspace package, that
+// every workspace-sibling dependency is pinned to that same exact version, and
+// that the test-only `neotales-ospm-e2e` package stays `publish = false`.
+
+import { isNotFoundError, readTextFileSync } from "vael:fs";
+import process from "node:process";
+
+interface CargoDependency {
+  readonly name: string;
+  readonly req: string;
+  readonly kind?: string | null;
+  readonly path?: string | null;
+}
+
+interface CargoPackage {
+  readonly name: string;
+  readonly version: string;
+  readonly publish?: string[] | null;
+  readonly dependencies?: readonly CargoDependency[];
+}
+
+interface CargoMetadata {
+  readonly packages?: readonly CargoPackage[];
+}
+
+function isPublishable(pkg: CargoPackage): boolean {
+  return pkg.publish === null || pkg.publish === undefined || pkg.publish.length > 0;
+}
+
+// `metadata.json` is written by the caller with `cargo metadata`; a missing one
+// is a usage error, and a stack trace is not a report. Say what to run instead.
+function readMetadata(): CargoMetadata | null {
+  try {
+    return JSON.parse(readTextFileSync("metadata.json")) as CargoMetadata;
+  } catch (error) {
+    if (isNotFoundError(error)) {
+      console.error(
+        "::error::metadata.json is missing; run `cargo metadata --no-deps --format-version 1 > metadata.json` first",
+      );
+      return null;
+    }
+    throw error;
+  }
+}
+
+function main(): number {
+  const metadata = readMetadata();
+  if (!metadata) {
+    return 1;
+  }
+  const packages = metadata.packages;
+  if (!packages || packages.length === 0) {
+    console.error("cargo metadata listed no packages");
+    return 1;
+  }
+
+  const versions: Record<string, string> = {};
+  const publishable = new Set<string>();
+  let e2eFound = false;
+  for (const pkg of packages) {
+    if (pkg.name === "neotales-ospm-e2e") {
+      e2eFound = true;
+      if (isPublishable(pkg)) {
+        console.log(
+          "::error::neotales-ospm-e2e is a test-only package and must stay publish = false",
+        );
+        return 1;
+      }
+    }
+    if (!isPublishable(pkg)) {
+      console.log(`${pkg.name}: not publishable, skipped`);
+      continue;
+    }
+    versions[pkg.name] = pkg.version;
+    publishable.add(pkg.name);
+  }
+
+  if (!e2eFound) {
+    console.log("::error::neotales-ospm-e2e is missing from cargo metadata");
+    return 1;
+  }
+
+  const names = Object.keys(versions);
+  if (names.length === 0) {
+    console.error("no publishable package found");
+    return 1;
+  }
+
+  const tag = process.env["TAG"];
+  if (!tag) {
+    console.error("::error::TAG environment variable is unset");
+    return 1;
+  }
+
+  console.log(`tag: ${tag}`);
+  for (const name of names) {
+    console.log(`${name}: ${versions[name]}`);
+  }
+
+  const distinct = new Set(Object.values(versions));
+  if (distinct.size !== 1) {
+    console.log(`::error::the crates carry different versions: ${JSON.stringify(versions)}`);
+    return 1;
+  }
+
+  const version = [...distinct][0]!;
+  const expected = `v${version}`;
+  if (tag !== expected) {
+    console.log(`::error::tag ${tag} does not match ${expected}`);
+    return 1;
+  }
+
+  // All publishable crates share a version and are released from one tag. A
+  // publishable crate that depends on a sibling in this workspace must name it
+  // as an exact, version-pinned requirement (`=X.Y.Z`), so a tag can never
+  // resolve a sibling from a different tree. Development dependencies are not
+  // published requirements and are skipped.
+  const exact = `=${version}`;
+  let lockstepFailed = false;
+  for (const pkg of packages) {
+    if (!publishable.has(pkg.name)) {
+      continue;
+    }
+    for (const dep of pkg.dependencies ?? []) {
+      if (dep.kind === "dev") {
+        continue;
+      }
+      if (!publishable.has(dep.name)) {
+        continue;
+      }
+      if (dep.req !== exact) {
+        console.log(
+          `::error::${pkg.name} depends on sibling ${dep.name} with req ${JSON.stringify(dep.req)}; ` +
+            `a workspace-sibling dependency must be ${JSON.stringify(exact)} for tag ${tag}`,
+        );
+        lockstepFailed = true;
+      } else {
+        console.log(`${pkg.name} -> ${dep.name} ${dep.req}: lockstep`);
+      }
+    }
+  }
+
+  return lockstepFailed ? 1 : 0;
+}
+
+process.exitCode = main();

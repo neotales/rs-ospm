@@ -14,7 +14,7 @@ pub const OPT_IN: &str = "NEOTALES_OSPM_E2E";
 
 /// Returns `true` when container E2E tests are enabled, or prints a skip notice.
 pub fn opt_in_enabled(test_name: &str) -> bool {
-    if std::env::var_os(OPT_IN).is_some() {
+    if std::env::var(OPT_IN).as_deref() == Ok("1") {
         assert!(
             docker_ready(),
             "{OPT_IN} is set, but `docker info` failed; start Docker or unset {OPT_IN}"

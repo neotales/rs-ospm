@@ -1,5 +1,25 @@
 name: release
 
+# Publishing is driven by a tag push, never by a branch or a manual dispatch.
+# The tag must equal `v` plus the version every publishable crate in this
+# repository carries, so the thing that ran is a thing that can be named. A
+# manual `workflow_dispatch` runs `check` only and can never reach `publish`.
+#
+# All publishable crates are released as one lockstep set and share a version:
+# every internal sibling requirement is exact (`=X.Y.Z`), and a tag that named
+# two versions would not describe one tree.
+#
+# Trusted publishing: the publish job asks crates.io for a short-lived token
+# over OIDC. There is no CARGO_REGISTRY_TOKEN secret in this repository.
+# crates.io cannot bootstrap a crate this way. The first upload of a new crate
+# is manual, and the release run for that version then skips it because the
+# version is already on the index. See RELEASE.md.
+#
+# The publish job sets no GitHub environment on purpose. The trusted publisher
+# saved on crates.io for this organisation has an empty environment, and
+# crates.io compares that field with the job's, so an environment on either
+# side alone fails the token exchange.
+
 on:
   push:
     tags: ["v*"]
@@ -8,103 +28,451 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
 jobs:
+  # Runs on both triggers. On workflow_dispatch this job is the whole release:
+  # checks and packaging, never a real publish.
   check:
+    name: pre-publish checks
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
       - uses: ./.github/actions/setup-rust
         with:
           cache-key: release
-      - run: sudo apt-get update && sudo apt-get install -y libapt-pkg-dev
-      - run: cargo fmt --all -- --check
-      - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
-      - run: cargo test --workspace --all-targets --all-features
-      - run: cargo test --workspace --doc --all-features
-      - env:
-          RUSTDOCFLAGS: "-D warnings"
-        run: cargo doc --workspace --all-features --no-deps
-      - name: Verify crate package lists
+
+      - uses: ./.github/actions/setup-vjs
+
+      - uses: ./.github/actions/package-order
+
+      - name: Install APT development headers
+        run: sudo apt-get update && sudo apt-get install -y libapt-pkg-dev
+
+      - name: Format
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+
+      # `--all-features` can hide a crate that only builds because a sibling
+      # turned one of its optional features on. Check every package's default
+      # and empty feature set, each domain feature on its own, the archives
+      # subsets, and the facade domains too.
+      - name: Isolated feature checks
+        shell: bash
         run: |
-          for crate in neotales-ospm-core neotales-ospm-linux-shims neotales-ospm-linux neotales-ospm-windows neotales-ospm-unix neotales-ospm-lang-tools neotales-ospm-archives neotales-ospm; do
-            cargo package --list --locked -p "$crate" >/dev/null
+          set -euo pipefail
+          run_clippy() {
+            local package="$1"
+            shift
+            cargo clippy -p "$package" --all-targets --locked "$@" -- -D warnings
+          }
+          for package in \
+            neotales-ospm-core \
+            neotales-ospm-linux \
+            neotales-ospm-linux-shims \
+            neotales-ospm-windows \
+            neotales-ospm-unix \
+            neotales-ospm-lang-tools \
+            neotales-ospm-archives \
+            neotales-ospm
+          do
+            run_clippy "$package"
+            run_clippy "$package" --no-default-features
           done
-      - name: Check tag and shared versions
-        if: startsWith(github.ref, 'refs/tags/v')
+          for features in release archive github gitlab aqua; do
+            run_clippy neotales-ospm-archives --features "$features"
+          done
+          for features in archives lang-tools linux unix windows all; do
+            run_clippy neotales-ospm --features "$features"
+          done
+          for features in apt-cli apt-native pacman-native flatpak-native rpm-native aur all-cli; do
+            run_clippy neotales-ospm-linux --features "$features"
+          done
+          for features in brew macports-cli freebsd-ports pkgin; do
+            run_clippy neotales-ospm-unix --features "$features"
+          done
+          for features in pacman rpm flatpak all-dynamic; do
+            run_clippy neotales-ospm-linux-shims --features "$features"
+          done
+
+      - name: Isolated feature tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          run_test() {
+            local package="$1"
+            shift
+            cargo test -p "$package" --all-targets --locked "$@"
+          }
+          for package in \
+            neotales-ospm-core \
+            neotales-ospm-linux \
+            neotales-ospm-linux-shims \
+            neotales-ospm-windows \
+            neotales-ospm-unix \
+            neotales-ospm-lang-tools \
+            neotales-ospm-archives \
+            neotales-ospm
+          do
+            run_test "$package"
+            run_test "$package" --no-default-features
+          done
+          for features in release archive github gitlab aqua; do
+            run_test neotales-ospm-archives --features "$features"
+          done
+          for features in archives lang-tools linux unix windows all; do
+            run_test neotales-ospm --features "$features"
+          done
+          for features in apt-cli apt-native pacman-native flatpak-native rpm-native aur all-cli; do
+            run_test neotales-ospm-linux --features "$features"
+          done
+          for features in brew macports-cli freebsd-ports pkgin; do
+            run_test neotales-ospm-unix --features "$features"
+          done
+          for features in pacman rpm flatpak all-dynamic; do
+            run_test neotales-ospm-linux-shims --features "$features"
+          done
+
+      - name: Test
+        run: cargo test --workspace --all-targets --all-features --locked
+
+      - name: Test with no default features
+        run: cargo test --workspace --exclude neotales-ospm-e2e --exclude neotales-ospm-linux-shims --all-targets --no-default-features --locked
+
+      # `--all-targets` skips doctests, so they are a step of their own. A
+      # doctest that no longer compiles is a broken crate on crates.io.
+      - name: Doctests
+        run: cargo test --workspace --doc --all-features --locked
+
+      - name: Documentation
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: cargo doc --workspace --all-features --no-deps --locked
+
+      # The artifact, not the checkout. Each crate is packaged without
+      # verification, extracted, and tested with its workspace siblings patched
+      # to the extracted copies. This proves a crate package is buildable while
+      # a sibling is still absent from the index.
+      - name: Test extracted packages against local siblings
+        run: vjs tools/package-preflight.vts
+
+      # Every publishable package is packaged and verified, in dependency order.
+      #
+      # A package that depends on another package in this repository cannot be
+      # verified against the registry until that sibling's version is on the
+      # index, which happens during this release rather than before it. That one
+      # failure is expected and tolerated, and only for a dependency named in
+      # `packages.tsv`. Any other failure fails the job. The isolated preflight
+      # above is the evidence for the tolerated case.
+      - name: Package without publishing
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          # Cargo names the failing requirement two ways. When the package is
+          # absent from the index it is `crate` alone; when the crate exists but
+          # no published version satisfies the requirement it is `crate = "req"`.
+          # A sibling whose index holds only an older prerelease is the second
+          # case, so match both spellings.
+          names_requirement() {
+            local output="$1" name="$2"
+            printf '%s\n' "$output" | grep -F "\`$name = " >/dev/null \
+              || printf '%s\n' "$output" | grep -F "\`$name\`" >/dev/null
+          }
+
+          expected_index_gap() {
+            local output="$1" deps="$2" name
+            for name in $(printf '%s' "$deps" | tr ',' ' '); do
+              [ -n "$name" ] || continue
+              if printf '%s\n' "$output" | grep -F "no matching package named \`$name\` found" >/dev/null; then
+                return 0
+              fi
+              if printf '%s\n' "$output" | grep -F 'failed to select a version for the requirement' >/dev/null \
+                && printf '%s\n' "$output" | grep -F "candidate versions found which didn't match" >/dev/null \
+                && names_requirement "$output" "$name"; then
+                return 0
+              fi
+            done
+            return 1
+          }
+
+          while IFS=$'\t' read -r package version manifest deps; do
+            echo "::group::dry run $package $version"
+            set +e
+            output=$(cargo publish -p "$package" --dry-run --locked 2>&1)
+            status=$?
+            set -e
+            printf '%s\n' "$output"
+            echo "::endgroup::"
+            if [ "$status" -eq 0 ]; then
+              continue
+            fi
+            if expected_index_gap "$output" "$deps"; then
+              echo "expected: $package cannot be verified until this release uploads its sibling"
+              continue
+            fi
+            echo "::error::package dry run failed for $package for a reason other than an unpublished sibling version"
+            exit 1
+          done < packages.tsv
+
+  # The dependencies that were resolved for the tagged commit, not whatever the
+  # lockfile resolves to today. Only a tag push can publish, so this job runs
+  # only for a tag push as well: a manual dispatch can never reach publish.
+  audit:
+    name: audit tagged dependencies
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-key: release-audit
+
+      - name: Install audit tools
+        run: |
+          cargo install cargo-deny --version 0.20.2 --locked
+          cargo install cargo-audit --version 0.22.2 --locked
+
+      # `cargo audit` reads no config file. An advisory ignore lives in
+      # deny.toml with its reason and delete condition, and has to be repeated
+      # here as `--ignore RUSTSEC-XXXX-YYYY`. There are no ignores today. Keep
+      # this list synced with deny.toml, and do not add one to make a red build
+      # green: fix it, or write the reason and the delete condition in deny.toml
+      # first.
+      #
+      # `--deny yanked` matches `yanked = "deny"` in deny.toml, so a tagged
+      # lockfile that keeps a yanked crate in the graph cannot publish.
+      - name: Check the lockfile against the advisory database
+        run: cargo audit --deny yanked
+
+      - name: Check advisories, licences, bans, and sources
+        run: cargo deny --locked check
+
+  version:
+    name: tag matches every crate version
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-key: release-version
+
+      - uses: ./.github/actions/setup-vjs
+
+      # The versions and sibling pins come from cargo metadata, not from a list
+      # in this file, so a crate added later is covered without an edit here.
+      - name: Compare the tag with every publishable manifest
+        shell: bash
         env:
           TAG: ${{ github.ref_name }}
         run: |
-          python3 - <<'PY'
-          import os, tomllib
-          versions = []
-          for path in ("core/Cargo.toml", "linux-shims/Cargo.toml", "linux/Cargo.toml", "windows/Cargo.toml", "unix/Cargo.toml", "lang-tools/Cargo.toml", "archives/Cargo.toml", "ospm/Cargo.toml"):
-              with open(path, "rb") as f:
-                  versions.append(tomllib.load(f)["package"]["version"])
-          if len(set(versions)) != 1 or os.environ["TAG"] != "v" + versions[0]:
-              raise SystemExit(f"tag and crate versions do not match: {versions}")
-          PY
+          set -euo pipefail
+          cargo metadata --no-deps --format-version 1 > metadata.json
+          vjs .github/scripts/check-release-tag.vts
 
   publish:
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: check
+    name: publish to crates.io
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [check, version, audit]
     runs-on: ubuntu-latest
+    timeout-minutes: 60
+    # No GitHub environment, deliberately. The trusted publisher stored on
+    # crates.io for this organisation has an empty environment, and crates.io
+    # compares that field with the job's. Setting `environment: release` here
+    # makes the OIDC token exchange fail with no other symptom. If someone ever
+    # does set an environment name on crates.io, this job must set that exact
+    # name. See RELEASE.md.
     permissions:
       id-token: write
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
       - uses: ./.github/actions/setup-rust
         with:
           cache-key: release-publish
-      - run: sudo apt-get update && sudo apt-get install -y libapt-pkg-dev
-      - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+
+      - uses: ./.github/actions/setup-vjs
+
+      - uses: ./.github/actions/package-order
+
+      # Fails when the crate does not exist on crates.io yet, or when the
+      # trusted publisher does not match this repository, this workflow file and
+      # an empty environment. That is the intended failure: there is nothing to
+      # fall back to, and no token to widen. See RELEASE.md for the first
+      # publish.
+      - name: Exchange the OIDC token for a crates.io token
         id: auth
-      - name: Publish crates in dependency order
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+
+      # One exchange covers every crate in this repository whose trusted
+      # publisher matches release.yml and an empty environment. Each package is
+      # named individually, in the order `packages.tsv` gives, so a crate marked
+      # `publish = false` is never uploaded by accident. A dependency is
+      # uploaded before the crate that names it; the index usually lags by a few
+      # seconds, which the retry loop absorbs. A re-run skips a version already
+      # on crates.io after verifying the sparse-index checksum. Do not
+      # republish, and do not delete or move the tag.
+      - name: Publish every package in dependency order
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+        shell: bash
         run: |
           set -euo pipefail
-          version="${GITHUB_REF_NAME#v}"
-          publish_crate() {
-            local crate="$1" code output status
+
+          registry_has() {
+            local crate="$1" version="$2" code
             code=$(curl -sS -o /dev/null -w '%{http_code}' \
               -H 'User-Agent: neotales-release (https://github.com/neotales)' \
-              "https://crates.io/api/v1/crates/${crate}/${version}")
-            if [ "$code" = 200 ]; then
-              echo "$crate $version is already published"
-              return 0
-            fi
-            if [ "$code" != 404 ]; then
-              echo "registry lookup failed: HTTP $code"
+              "https://crates.io/api/v1/crates/${crate}/${version}") || code="000"
+            case "$code" in
+              200)
+                return 0
+                ;;
+              404)
+                return 1
+                ;;
+              *)
+                # 5xx, 429, a connection failure (000) and anything else leave
+                # it unknown whether the version is published. Guessing "absent"
+                # would republish; guessing "present" would skip a crate. Both
+                # are wrong, so fail the run and let a re-run decide.
+                echo "::error::crates.io returned HTTP ${code} checking ${crate} ${version}; refusing to guess whether it is already published"
+                exit 1
+                ;;
+            esac
+          }
+
+          # Verifies that an already-present version on crates.io was built
+          # from the same `.crate` this checkout produces. A bare HTTP 200 only
+          # says *a* build of that version exists; the sparse-index `cksum`
+          # proves it is *this* build. A mismatch fails the release.
+          verify_index_checksum() {
+            local package="$1" version="$2" crate_path index index_sum local_crate local_sum
+            case ${#package} in
+              1) crate_path="1/${package}" ;;
+              2) crate_path="2/${package}" ;;
+              3) crate_path="3/${package:0:1}/${package}" ;;
+              *) crate_path="${package:0:2}/${package:2:2}/${package}" ;;
+            esac
+            if ! index=$(curl -sS -f \
+              -H 'User-Agent: neotales-release (https://github.com/neotales)' \
+              "https://index.crates.io/${crate_path}"); then
+              echo "::error::could not read the crates.io sparse index for ${package}"
               return 1
             fi
-            for attempt in $(seq 1 20); do
-              set +e
-              output=$(cargo publish -p "$crate" --locked 2>&1)
-              status=$?
-              set -e
-              printf '%s\n' "$output"
-              if [ "$status" -eq 0 ] || printf '%s\n' "$output" | grep -Fq 'already uploaded'; then
+            index_sum=$(printf '%s\n' "$index" \
+              | jq -r --arg v "$version" 'select(.vers == $v) | .cksum' | tail -n 1)
+            local_crate="target/package/${package}-${version}.crate"
+            if [ ! -f "$local_crate" ]; then
+              cargo package -p "$package" --locked --no-verify >/dev/null
+            fi
+            local_sum=$(sha256sum "$local_crate" | awk '{print $1}')
+            if [ -z "$index_sum" ] || [ "$index_sum" != "$local_sum" ]; then
+              echo "::error::${package} ${version} is on crates.io but its index checksum (${index_sum:-missing}) does not match the local artifact (${local_sum}); refusing to continue"
+              return 1
+            fi
+            echo "${package} ${version} index checksum matches the local artifact"
+          }
+
+          # Cargo names the failing requirement two ways: `crate` alone when the
+          # package is absent, and `crate = "req"` when the crate exists but no
+          # published version satisfies the requirement. A sibling being
+          # published earlier in this run is the second case when the index
+          # already holds an older prerelease, so match both spellings.
+          names_requirement() {
+            local output="$1" name="$2"
+            printf '%s\n' "$output" | grep -F "\`$name = " >/dev/null \
+              || printf '%s\n' "$output" | grep -F "\`$name\`" >/dev/null
+          }
+
+          # True only for an index-lag failure naming a sibling this workspace
+          # published earlier in this run. The two spellings cargo uses are
+          # `no matching package named ...` and `failed to select a version for
+          # the requirement ... candidate versions found which didn't match`.
+          # A `failed to select` that names no workspace sibling is not a
+          # reason to retry: it is a real resolution failure and must fail the
+          # run.
+          index_lag_for_sibling() {
+            local output="$1" deps="$2" dep
+            for dep in $(printf '%s' "$deps" | tr ',' ' '); do
+              [ -n "$dep" ] || continue
+              if printf '%s\n' "$output" | grep -F "no matching package named \`$dep\` found" >/dev/null; then
                 return 0
               fi
-              if printf '%s\n' "$output" | grep -Eiq '429|rate limit|too many requests'; then
-                echo "rate-limited publishing $crate (attempt $attempt); waiting 30s"
-                sleep 30
-              elif printf '%s\n' "$output" | grep -Fq 'failed to select a version for the requirement' \
-                || printf '%s\n' "$output" | grep -Fq 'no matching package named'; then
-                echo "index lag publishing $crate (attempt $attempt); waiting 30s"
-                sleep 30
-              else
-                return "$status"
+              if printf '%s\n' "$output" | grep -F 'failed to select a version for the requirement' >/dev/null \
+                && printf '%s\n' "$output" | grep -F "candidate versions found which didn't match" >/dev/null \
+                && names_requirement "$output" "$dep"; then
+                return 0
               fi
             done
             return 1
           }
-          publish_crate neotales-ospm-core
-          publish_crate neotales-ospm-linux-shims
-          publish_crate neotales-ospm-linux
-          publish_crate neotales-ospm-windows
-          publish_crate neotales-ospm-unix
-          publish_crate neotales-ospm-lang-tools
-          publish_crate neotales-ospm-archives
-          publish_crate neotales-ospm
+
+          publish_crate() {
+            local package="$1" version="$2" deps="$3"
+            local attempt output status
+            for attempt in $(seq 1 15); do
+              set +e
+              output=$(cargo publish -p "$package" --locked 2>&1)
+              status=$?
+              set -e
+              printf '%s\n' "$output"
+              if [ "$status" -eq 0 ]; then
+                echo "uploaded $package $version"
+                return 0
+              fi
+              if printf '%s\n' "$output" | grep -F 'already uploaded' >/dev/null; then
+                # "already uploaded" means the registry accepted an upload, but
+                # the response can be the only evidence. Confirm the version is
+                # actually listed before treating it as success; a version that
+                # reported "already uploaded" and is not on the index would make
+                # every later crate's dependency resolution fail.
+                if registry_has "$package" "$version"; then
+                  verify_index_checksum "$package" "$version" || return 1
+                  echo "$package $version is listed on crates.io; not publishing again"
+                  return 0
+                fi
+                echo "::error::$package $version reported 'already uploaded' but crates.io does not list it"
+                return 1
+              fi
+              if printf '%s\n' "$output" | grep -Eiq '429|rate limit|too many requests'; then
+                echo "rate-limited publishing $package (attempt $attempt); waiting 20s"
+                sleep 20
+                continue
+              fi
+              if index_lag_for_sibling "$output" "$deps"; then
+                echo "sibling index lag publishing $package (attempt $attempt); waiting 20s"
+                sleep 20
+                continue
+              fi
+              echo "publish of $package failed for a reason other than rate limiting or a known sibling index lag"
+              return 1
+            done
+            echo "publish of $package did not succeed after retries"
+            return 1
+          }
+
+          while IFS=$'\t' read -r package version manifest deps; do
+            if registry_has "$package" "$version"; then
+              verify_index_checksum "$package" "$version"
+              echo "$package $version is already on crates.io; not publishing again"
+              continue
+            fi
+            publish_crate "$package" "$version" "$deps"
+          done < packages.tsv

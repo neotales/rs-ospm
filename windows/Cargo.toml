@@ -24,25 +24,30 @@ all = [
 ]
 chocolatey-cli = ["dep:neotales-exec"]
 installers-https = ["dep:reqwest", "dep:tempfile", "installers-local"]
-installers-local = ["dep:neotales-exec", "dep:sha2", "dep:zip"]
+installers-local = ["dep:flate2", "dep:neotales-exec", "dep:sha2", "dep:zip"]
 scoop-cli = ["dep:neotales-exec"]
 win-installer = ["installers-https"]
 winget-cli = ["dep:neotales-exec"]
 winget-native = ["dep:libloading"]
 
 [dependencies]
-neotales-exec = { version = "0.0.0-alpha.3", optional = true }
-neotales-ospm-core = { path = "../core", version = "0.0.0-alpha.2" }
-reqwest = { version = "0.13", default-features = false, features = ["blocking", "rustls"], optional = true }
-sha2 = { version = "0.11", optional = true }
-tempfile = { version = "3", optional = true }
-zip = { version = "9.5.0", default-features = false, features = ["deflate"], optional = true }
+neotales-exec = { workspace = true, optional = true }
+neotales-ospm-core = { workspace = true }
+reqwest = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
+tempfile = { workspace = true, optional = true }
+zip = { workspace = true, optional = true }
+flate2 = { workspace = true, optional = true }
 
 [dev-dependencies]
-tempfile = "3"
+tempfile = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
-libloading = { version = "0.8", optional = true }
+libloading = { workspace = true, optional = true }
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
 
 [lints]
 workspace = true

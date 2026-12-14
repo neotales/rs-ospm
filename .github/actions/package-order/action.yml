@@ -1,0 +1,28 @@
+name: Package order
+description: Write the publishable workspace packages in dependency order to packages.tsv.
+
+# The release workflow must publish every publishable crate and nothing else.
+# `cargo publish --workspace` would do neither: it publishes in one order and
+# fails the whole run when one crate is already on the index. This action reads
+# `cargo metadata`, drops anything with `publish = false`, and topologically
+# sorts the rest by their edges to other packages in this workspace. The field
+# order is:
+#
+#   name <TAB> version <TAB> manifest path <TAB> comma-separated workspace deps
+#
+# A helper crate belongs in this repository only if it is marked
+# `publish = false`; then it is absent from the list. A crate that is missing
+# from the list for another reason would never be published, so the action
+# prints every member with its publishability for the reader to check.
+
+runs:
+  using: composite
+  steps:
+    - uses: ./.github/actions/setup-vjs
+
+    - name: Enumerate publishable packages in dependency order
+      shell: bash
+      run: |
+        set -euo pipefail
+        cargo metadata --no-deps --format-version 1 > metadata.json
+        vjs .github/scripts/package-order.vts

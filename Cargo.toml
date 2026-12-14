@@ -14,5 +14,33 @@ members = [
     "e2e",
 ]
 
+# Shared dependency table. Internal workspace crates carry exact lockstep pins
+# so one v* tag always resolves one tree; external dependencies are declared
+# once here so the members cannot drift apart.
+[workspace.dependencies]
+neotales-ospm-core = { path = "core", version = "=0.0.0-alpha.2" }
+neotales-ospm-linux = { path = "linux", version = "=0.0.0-alpha.2" }
+neotales-ospm-windows = { path = "windows", version = "=0.0.0-alpha.2" }
+neotales-ospm-unix = { path = "unix", version = "=0.0.0-alpha.2" }
+neotales-ospm-lang-tools = { path = "lang-tools", version = "=0.0.0-alpha.2" }
+neotales-ospm-archives = { path = "archives", version = "=0.0.0-alpha.2" }
+
+bzip2 = { version = "0.6" }
+flate2 = { version = "1" }
+globset = { version = "0.4" }
+libloading = { version = "0.9" }
+neotales-exec = { version = "0.1" }
+regex = { version = "1" }
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "rustls"] }
+serde = { version = "1", features = ["derive"] }
+serde-saphyr = { version = "3.1", default-features = false, features = ["deserialize"] }
+serde_json = { version = "1" }
+sha2 = { version = "0.11" }
+tar = { version = "0.4" }
+tempfile = { version = "3" }
+testcontainers = { version = "=0.29.2", features = ["blocking"] }
+xz2 = { version = "0.1" }
+zip = { version = "9.9", default-features = false, features = ["deflate-flate2"] }
+
 [workspace.lints.rust]
 missing_docs = "warn"

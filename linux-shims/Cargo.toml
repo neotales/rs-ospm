@@ -24,11 +24,18 @@ pacman = ["dep:libloading"]
 rpm = ["dep:libloading"]
 
 [dependencies]
-libloading = { version = "0.8", optional = true }
-neotales-ospm-core = { path = "../core", version = "0.0.0-alpha.2" }
+libloading = { workspace = true, optional = true }
+neotales-ospm-core = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 apt-pkg-native = { version = "0.3.3", optional = true }
+
+[package.metadata.docs.rs]
+# apt-native needs system libapt-pkg C++ headers unavailable on docs.rs, so
+# document the three dynamic shim modules instead.
+no-default-features = true
+features = ["pacman", "rpm", "flatpak"]
+rustdoc-args = ["--cfg", "docsrs"]
 
 [lints]
 workspace = true

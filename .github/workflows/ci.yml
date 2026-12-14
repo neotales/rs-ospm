@@ -1,6 +1,7 @@
 name: ci
 
-# The virtual workspace contains the core and manager-specific crates.
+# The virtual workspace contains the core and manager-specific crates plus the
+# LGPL shims crate and the test-only e2e package.
 
 on:
   push:
@@ -27,7 +28,7 @@ jobs:
   check:
     name: ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -43,20 +44,35 @@ jobs:
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libapt-pkg-dev
 
+      # `cargo fmt` has no `--locked` flag; every other cargo command below
+      # passes `--locked` so a resolution change arrives as a lockfile diff
+      # rather than as a silently different build.
       - name: Format
         run: cargo fmt --all -- --check
 
       - name: Clippy
-        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+
+      # `--all-features` turns every optional feature on at once and cargo may
+      # unify a feature across packages in one build. Check the empty default
+      # set too, so a crate that only compiles because a sibling enabled a
+      # feature is caught here.
+      - name: Clippy with no default features
+        run: cargo clippy --workspace --all-targets --no-default-features --locked -- -D warnings
 
       - name: Test
-        run: cargo test --workspace --all-targets --all-features
+        run: cargo test --workspace --all-targets --all-features --locked
+
+      - name: Test with no default features
+        run: cargo test --workspace --exclude neotales-ospm-e2e --exclude neotales-ospm-linux-shims --all-targets --no-default-features --locked
 
       # Docker is present on GitHub's Linux runners. The test itself fails
       # when NEOTALES_OSPM_E2E=1 is set and the daemon is unreachable, so a
-      # runner without Docker is a red build rather than a silent skip.
+      # runner without Docker is a red build rather than a silent skip. It is
+      # skipped on pull_request so untrusted PRs never run the live container
+      # installer fetches.
       - name: Test Linux container backends
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && github.event_name != 'pull_request'
         env:
           NEOTALES_OSPM_E2E: "1"
         run: cargo test -p neotales-ospm-e2e --locked
@@ -71,28 +87,32 @@ jobs:
         if: runner.os == 'Linux'
         env:
           NEOTALES_OSPM_TEST_APT: "1"
-        run: cargo test -p neotales-ospm-linux --features apt-cli --test apt_cli real_apt_read_operations_when_configured
+        run: cargo test -p neotales-ospm-linux --features apt-cli --test apt_cli real_apt_read_operations_when_configured --locked
 
       - name: Test the native shared-library boundary
         if: runner.os == 'Linux'
         run: |
-          cargo build -p neotales-ospm-linux-shims --features apt-native
+          cargo build -p neotales-ospm-linux-shims --features apt-native --locked
           export NEOTALES_OSPM_APT_SHIM="$(pwd)/target/debug/libneotales_ospm_linux_shims.so"
-          cargo test -p neotales-ospm-linux --features apt-native --test apt_ffi native_shim_when_configured
+          cargo test -p neotales-ospm-linux --features apt-native --test apt_ffi native_shim_when_configured --locked
 
       # `--all-targets` does not run doctests.
       - name: Doc tests
-        run: cargo test --workspace --doc --all-features
+        run: cargo test --workspace --doc --all-features --locked
+
+      # A caller who takes a crate as published gets the default feature set.
+      - name: Doc tests with the default features
+        run: cargo test --workspace --doc --locked
 
       - name: Documentation
         env:
           RUSTDOCFLAGS: "-D warnings"
-        run: cargo doc --workspace --all-features --no-deps
+        run: cargo doc --workspace --all-features --no-deps --locked
 
   msrv:
     name: msrv
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -103,42 +123,110 @@ jobs:
         with:
           cache-key: msrv
 
+      - uses: ./.github/actions/setup-vjs
+
       - name: Install APT development headers
         run: sudo apt-get update && sudo apt-get install -y libapt-pkg-dev
 
       # Every workspace member must declare the same minimum, not just the
       # first package cargo happens to list.
       - name: Check the declared minimum Rust version
+        shell: bash
         run: |
+          set -euo pipefail
           cargo metadata --no-deps --format-version 1 > metadata.json
-          python3 - <<'PY'
-          import json
-          import sys
-
-          with open("metadata.json", encoding="utf-8") as handle:
-              packages = json.load(handle)["packages"]
-
-          if not packages:
-              sys.exit("cargo metadata listed no packages")
-
-          failed = False
-          for package in packages:
-              declared = package.get("rust_version") or ""
-              print(f"{package['name']}: rust-version {declared or '<unset>'}")
-              if declared != "1.100":
-                  print(
-                      f"::error::{package['name']} must declare "
-                      f'rust-version = "1.100", found {declared or "<unset>"}.'
-                  )
-                  failed = True
-          sys.exit(1 if failed else 0)
-          PY
+          vjs .github/scripts/check-msrv.vts
 
       - name: Test on the minimum supported Rust version
-        run: cargo test --workspace --all-targets --all-features
+        run: cargo test --workspace --all-targets --all-features --locked
 
       # The README samples are doctests. A sample that needs a newer language
       # feature than the declared minimum would otherwise break the crate for
       # every reader on 1.100.0 while this job stayed green.
       - name: Doc tests on the minimum supported Rust version
-        run: cargo test --workspace --doc --all-features
+        run: cargo test --workspace --doc --all-features --locked
+
+  # `--all-features` in the check job turns every optional feature on at once,
+  # and cargo may unify a feature across packages in one build. That can hide a
+  # package that only compiles because a sibling turned a feature on. This job
+  # names one package and one feature set per matrix entry, so no union can mask
+  # a broken combination.
+  features:
+    name: features (${{ matrix.package }} ${{ matrix.name }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { package: neotales-ospm-core, name: default, args: "" }
+          - { package: neotales-ospm-core, name: no-default-features, args: "--no-default-features" }
+          - { package: neotales-ospm-linux, name: default, args: "" }
+          - { package: neotales-ospm-linux, name: no-default-features, args: "--no-default-features" }
+          - { package: neotales-ospm-linux, name: apt-cli, args: "--features apt-cli" }
+          - { package: neotales-ospm-linux, name: apt-native, args: "--features apt-native" }
+          - { package: neotales-ospm-linux, name: pacman-native, args: "--features pacman-native" }
+          - { package: neotales-ospm-linux, name: flatpak-native, args: "--features flatpak-native" }
+          - { package: neotales-ospm-linux, name: rpm-native, args: "--features rpm-native" }
+          - { package: neotales-ospm-linux, name: aur, args: "--features aur" }
+          - { package: neotales-ospm-linux, name: all-cli, args: "--features all-cli" }
+          - { package: neotales-ospm-windows, name: default, args: "" }
+          - { package: neotales-ospm-windows, name: no-default-features, args: "--no-default-features" }
+          - { package: neotales-ospm-windows, name: installers-local, args: "--features installers-local" }
+          - { package: neotales-ospm-windows, name: winget-native, args: "--features winget-native" }
+          - { package: neotales-ospm-unix, name: default, args: "" }
+          - { package: neotales-ospm-unix, name: no-default-features, args: "--no-default-features" }
+          - { package: neotales-ospm-unix, name: brew, args: "--features brew" }
+          - { package: neotales-ospm-unix, name: macports-cli, args: "--features macports-cli" }
+          - { package: neotales-ospm-unix, name: freebsd-ports, args: "--features freebsd-ports" }
+          - { package: neotales-ospm-unix, name: pkgin, args: "--features pkgin" }
+          - { package: neotales-ospm-lang-tools, name: default, args: "" }
+          - { package: neotales-ospm-lang-tools, name: no-default-features, args: "--no-default-features" }
+          - { package: neotales-ospm-lang-tools, name: all-features, args: "--all-features" }
+          - { package: neotales-ospm-archives, name: default, args: "" }
+          - { package: neotales-ospm-archives, name: no-default-features, args: "--no-default-features" }
+          - { package: neotales-ospm-archives, name: release, args: "--features release" }
+          - { package: neotales-ospm-archives, name: archive, args: "--features archive" }
+          - { package: neotales-ospm-archives, name: github, args: "--features github" }
+          - { package: neotales-ospm-archives, name: gitlab, args: "--features gitlab" }
+          - { package: neotales-ospm-archives, name: aqua, args: "--features aqua" }
+          - { package: neotales-ospm-linux-shims, name: default, args: "" }
+          - { package: neotales-ospm-linux-shims, name: no-default-features, args: "--no-default-features" }
+          - { package: neotales-ospm-linux-shims, name: pacman, args: "--features pacman" }
+          - { package: neotales-ospm-linux-shims, name: rpm, args: "--features rpm" }
+          - { package: neotales-ospm-linux-shims, name: flatpak, args: "--features flatpak" }
+          - { package: neotales-ospm-linux-shims, name: all-dynamic, args: "--features all-dynamic" }
+          - { package: neotales-ospm, name: default, args: "" }
+          - { package: neotales-ospm, name: no-default-features, args: "--no-default-features" }
+          - { package: neotales-ospm, name: archives, args: "--features archives" }
+          - { package: neotales-ospm, name: lang-tools, args: "--features lang-tools" }
+          - { package: neotales-ospm, name: linux, args: "--features linux" }
+          - { package: neotales-ospm, name: unix, args: "--features unix" }
+          - { package: neotales-ospm, name: windows, args: "--features windows" }
+          - { package: neotales-ospm, name: all, args: "--features all" }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: ./.github/actions/setup-rust
+        with:
+          # One cache per entry, and no commas in the key: GitHub rejects a
+          # cache key that contains one.
+          cache-key: features-${{ matrix.package }}-${{ matrix.name }}
+
+      - name: Clippy
+        env:
+          PACKAGE: ${{ matrix.package }}
+          ARGS: ${{ matrix.args }}
+        run: |
+          # ARGS is a list of cargo flags, so it must split into words; quoting
+          # it would pass `--features apt-cli` as one argument.
+          # shellcheck disable=SC2086
+          cargo clippy -p "$PACKAGE" --all-targets $ARGS --locked -- -D warnings
+
+      - name: Test
+        env:
+          PACKAGE: ${{ matrix.package }}
+          ARGS: ${{ matrix.args }}
+        run: |
+          # shellcheck disable=SC2086
+          cargo test -p "$PACKAGE" --all-targets $ARGS --locked

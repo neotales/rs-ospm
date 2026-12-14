@@ -13,11 +13,35 @@ pub mod macports_cli;
 #[cfg(feature = "pkgin")]
 pub mod pkgin;
 
+#[cfg(any(
+    feature = "brew",
+    feature = "freebsd-ports",
+    feature = "macports-cli",
+    feature = "pkgin"
+))]
 pub(crate) const MAX_CLI_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
+#[cfg(any(
+    feature = "brew",
+    feature = "freebsd-ports",
+    feature = "macports-cli",
+    feature = "pkgin"
+))]
 #[allow(dead_code)]
 pub(crate) const MAX_CLI_STDERR_BYTES: usize = 64 * 1024;
+#[cfg(any(
+    feature = "brew",
+    feature = "freebsd-ports",
+    feature = "macports-cli",
+    feature = "pkgin"
+))]
 pub(crate) const CLI_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
 
+#[cfg(any(
+    feature = "brew",
+    feature = "freebsd-ports",
+    feature = "macports-cli",
+    feature = "pkgin"
+))]
 #[allow(dead_code)]
 pub(crate) fn bound_capture(cmd: neotales_exec::Command) -> neotales_exec::Command {
     cmd.max_output_bytes(MAX_CLI_OUTPUT_BYTES)
@@ -25,6 +49,12 @@ pub(crate) fn bound_capture(cmd: neotales_exec::Command) -> neotales_exec::Comma
         .timeout(CLI_TIMEOUT)
 }
 
+#[cfg(any(
+    feature = "brew",
+    feature = "freebsd-ports",
+    feature = "macports-cli",
+    feature = "pkgin"
+))]
 #[allow(dead_code)]
 pub(crate) fn bound_status(cmd: neotales_exec::Command) -> neotales_exec::Command {
     cmd.max_output_bytes(MAX_CLI_OUTPUT_BYTES)
@@ -32,6 +62,12 @@ pub(crate) fn bound_status(cmd: neotales_exec::Command) -> neotales_exec::Comman
         .timeout(CLI_TIMEOUT)
 }
 
+#[cfg(any(
+    feature = "brew",
+    feature = "freebsd-ports",
+    feature = "macports-cli",
+    feature = "pkgin"
+))]
 #[allow(dead_code)]
 pub(crate) fn validate_cli_flags(flags: &[String]) -> bool {
     flags.iter().all(|flag| {
@@ -42,6 +78,12 @@ pub(crate) fn validate_cli_flags(flags: &[String]) -> bool {
     })
 }
 
+#[cfg(any(
+    feature = "brew",
+    feature = "freebsd-ports",
+    feature = "macports-cli",
+    feature = "pkgin"
+))]
 /// Cap stderr size and strip embedded URL userinfo credentials (`scheme://user:pass@host`).
 #[allow(dead_code)]
 pub(crate) fn sanitize_stderr(stderr: &[u8]) -> Vec<u8> {
@@ -58,6 +100,12 @@ pub(crate) fn sanitize_stderr(stderr: &[u8]) -> Vec<u8> {
     bytes[..end].to_vec()
 }
 
+#[cfg(any(
+    feature = "brew",
+    feature = "freebsd-ports",
+    feature = "macports-cli",
+    feature = "pkgin"
+))]
 #[allow(dead_code)]
 fn redact_url_credentials(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
@@ -84,6 +132,12 @@ fn redact_url_credentials(input: &str) -> String {
     out
 }
 
+#[cfg(any(
+    feature = "brew",
+    feature = "freebsd-ports",
+    feature = "macports-cli",
+    feature = "pkgin"
+))]
 #[allow(dead_code)]
 pub(crate) fn exec_err_to_io(err: neotales_exec::Error) -> std::io::Error {
     match err {

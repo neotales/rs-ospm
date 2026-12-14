@@ -9,7 +9,7 @@ use std::process::Command;
 const OPT_IN: &str = "NEOTALES_OSPM_HOST_E2E";
 
 fn enabled(test_name: &str) -> bool {
-    if std::env::var_os(OPT_IN).is_some() {
+    if std::env::var(OPT_IN).as_deref() == Ok("1") {
         true
     } else {
         eprintln!("skipping {test_name}: set {OPT_IN}=1 to run host runner checks");

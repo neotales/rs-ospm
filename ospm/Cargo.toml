@@ -21,12 +21,16 @@ unix = ["dep:neotales-ospm-unix", "neotales-ospm-unix/all"]
 windows = ["dep:neotales-ospm-windows", "neotales-ospm-windows/all"]
 
 [dependencies]
-neotales-ospm-archives = { path = "../archives", version = "0.0.0-alpha.2", optional = true }
-neotales-ospm-core = { path = "../core", version = "0.0.0-alpha.2" }
-neotales-ospm-lang-tools = { path = "../lang-tools", version = "0.0.0-alpha.2", optional = true }
-neotales-ospm-linux = { path = "../linux", version = "0.0.0-alpha.2", optional = true }
-neotales-ospm-unix = { path = "../unix", version = "0.0.0-alpha.2", optional = true }
-neotales-ospm-windows = { path = "../windows", version = "0.0.0-alpha.2", optional = true }
+neotales-ospm-archives = { workspace = true, optional = true }
+neotales-ospm-core = { workspace = true }
+neotales-ospm-lang-tools = { workspace = true, optional = true }
+neotales-ospm-linux = { workspace = true, optional = true }
+neotales-ospm-unix = { workspace = true, optional = true }
+neotales-ospm-windows = { workspace = true, optional = true }
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
 
 [lints]
 workspace = true

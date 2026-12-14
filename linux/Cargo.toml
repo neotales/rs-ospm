@@ -42,12 +42,16 @@ yum-cli = ["dep:neotales-exec"]
 zypper-cli = ["dep:neotales-exec"]
 
 [dependencies]
-libloading = { version = "0.8", optional = true }
-neotales-exec = { version = "0.0.0-alpha.3", optional = true }
-neotales-ospm-core = { path = "../core", version = "0.0.0-alpha.2" }
-reqwest = { version = "0.13", default-features = false, features = ["blocking", "json", "rustls"], optional = true }
-serde = { version = "1", features = ["derive"], optional = true }
-serde_json = { version = "1", optional = true }
+libloading = { workspace = true, optional = true }
+neotales-exec = { workspace = true, optional = true }
+neotales-ospm-core = { workspace = true }
+reqwest = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
 
 [lints]
 workspace = true
