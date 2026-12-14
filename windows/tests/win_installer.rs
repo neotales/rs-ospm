@@ -510,6 +510,35 @@ fn powershell_plan_avoids_interpolation_and_portable_rejects_reserved_and_case_c
     ));
 }
 
+#[test]
+fn msix_plan_normalizes_verbatim_drive_prefix_but_rejects_wildcards() {
+    let verbatim = Path::new(r"\\?\C:\Temp\app.msix");
+    let plain = Path::new(r"C:\Temp\app.msix");
+    for scope in [InstallScope::User, InstallScope::Machine] {
+        let req = InstallRequest::new(InstallerKind::Msix).with_scope(scope);
+        let verbatim_plan = plan_install(verbatim, &req).unwrap().unwrap();
+        let plain_plan = plan_install(plain, &req).unwrap().unwrap();
+        assert_eq!(verbatim_plan.args, plain_plan.args);
+        assert!(!verbatim_plan.args[3].contains(r"\\?\"));
+    }
+
+    for bad in [
+        r"\\?\C:\Temp\app?.msix",
+        r"C:\Temp\app[1].msix",
+        r"C:\Temp\app*.msix",
+        r"\\?\UNC\server\share\app.msix",
+    ] {
+        let err = plan_install(Path::new(bad), &InstallRequest::new(InstallerKind::Msix));
+        assert!(
+            matches!(
+                err,
+                Err(Error::Invalid("wildcard characters in MSIX/AppX path"))
+            ),
+            "expected wildcard rejection for {bad}, got {err:?}"
+        );
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn portable_extraction_rejects_intermediate_symlink_destination_before_writing() {

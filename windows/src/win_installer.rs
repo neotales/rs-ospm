@@ -480,6 +480,21 @@ fn validate_sha256_hex(hex: &str) -> Result<String, Error> {
     Ok(hex.to_ascii_lowercase())
 }
 
+/// Strips a Windows verbatim drive prefix (`\\?\X:\`) so PowerShell appx cmdlets
+/// receive a normal drive path. Non-drive verbatim prefixes (`\\?\UNC\...`) are left
+/// untouched and therefore still fail the MSIX wildcard check.
+fn normalize_verbatim_drive_prefix(path: &str) -> &str {
+    if let Some(rest) = path.strip_prefix(r"\\?\")
+        && rest.len() >= 3
+        && rest.as_bytes()[0].is_ascii_alphabetic()
+        && rest.as_bytes()[1] == b':'
+        && rest.as_bytes()[2] == b'\\'
+    {
+        return rest;
+    }
+    path
+}
+
 fn validate_target_dir(path: &Path, require_absolute: bool) -> Result<(), Error> {
     let text = path
         .to_str()
@@ -668,10 +683,11 @@ pub fn plan_install(
                     "MSIX/AppX standard installs do not accept a custom target_dir".to_owned(),
                 ));
             }
-            if inst_str.contains(['*', '?', '[', ']']) {
+            let msix_path = normalize_verbatim_drive_prefix(inst_str);
+            if msix_path.contains(['*', '?', '[', ']']) {
                 return Err(Error::Invalid("wildcard characters in MSIX/AppX path"));
             }
-            let pkg_b64 = encode_base64(inst_str.as_bytes());
+            let pkg_b64 = encode_base64(msix_path.as_bytes());
             let pkg_expr = format!(
                 "([System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('{pkg_b64}')))"
             );
