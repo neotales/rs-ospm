@@ -32,6 +32,7 @@ type RpmdbFreeIterator = unsafe extern "C" fn(*mut c_void) -> *mut c_void;
 type HeaderGetString = unsafe extern "C" fn(*mut c_void, c_uint) -> *const c_char;
 
 /// Error loading or querying `librpm`.
+#[non_exhaustive]
 #[derive(Debug)]
 pub enum Error {
     /// A shared library or required symbol could not be loaded.

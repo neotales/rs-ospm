@@ -22,8 +22,10 @@ All backends default to disabled (`default = []`).
 
 **Drive Windows package managers and installers cleanly.** 🪟 CLI backends
 validate arguments against Windows batch-wrapper metacharacters, enforce bounded
-output capture and timeouts, and never invoke a shell (except where documented
-for MSIX/AppX PowerShell installation plans).
+output capture and timeouts, and never invoke a shell except where documented:
+Scoop and Chocolatey `.cmd` batch wrappers are started by the platform command
+interpreter with metacharacter restrictions, and MSIX/AppX installation invokes
+`powershell.exe` directly for `Add-AppxPackage`.
 
 ```rust,no_run
 # #[cfg(feature = "winget-cli")]

@@ -13,9 +13,10 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use neotales_exec::{Command, Output};
-use neotales_ospm_core::{is_localhost_hostname, is_non_global_ip, sanitize_stderr};
-
+use neotales_ospm_core::sanitize_stderr;
 #[cfg(feature = "installers-https")]
+use neotales_ospm_core::{is_localhost_hostname, is_non_global_ip};
+
 use reqwest::StatusCode;
 #[cfg(feature = "installers-https")]
 use reqwest::blocking::Client;
@@ -358,10 +359,8 @@ pub enum Error {
     /// Requested option or mode is not supported for this installer format.
     UnsupportedOption(String),
     /// HTTPS download failed.
-    #[cfg(feature = "installers-https")]
     Http(reqwest::Error),
     /// Remote server returned non-success HTTP status or disallowed redirect.
-    #[cfg(feature = "installers-https")]
     Status(StatusCode),
     /// Remote payload exceeded [`InstallRequest::max_download_bytes`].
     DownloadLimitExceeded,
@@ -409,9 +408,7 @@ impl fmt::Display for Error {
         match self {
             Self::Invalid(msg) => write!(f, "invalid installer request: {msg}"),
             Self::UnsupportedOption(msg) => write!(f, "unsupported installer option: {msg}"),
-            #[cfg(feature = "installers-https")]
             Self::Http(err) => write!(f, "installer download: {err}"),
-            #[cfg(feature = "installers-https")]
             Self::Status(status) => write!(f, "installer download HTTP {status}"),
             Self::DownloadLimitExceeded => f.write_str("installer download exceeded byte limit"),
             Self::ChecksumMismatch { expected, actual } => {
@@ -447,7 +444,6 @@ impl fmt::Display for Error {
 impl StdError for Error {
     fn source(&self) -> Option<&(dyn StdError + 'static)> {
         match self {
-            #[cfg(feature = "installers-https")]
             Self::Http(err) => Some(err),
             Self::Io(err) => Some(err),
             _ => None,
@@ -985,6 +981,16 @@ pub fn classify_exit_code(
     stderr: Vec<u8>,
 ) -> Result<ExitOutcome, Error> {
     let stderr = sanitize_stderr(&String::from_utf8_lossy(&stderr)).into_bytes();
+    // Inno Setup exit code 8 means a required system restart is pending. It is
+    // a hard failure even if a caller also lists 8 in extra_success_codes or
+    // extra_reboot_codes; the overrides must never mask it.
+    if kind == InstallerKind::InnoSetup && code == 8 {
+        return Err(Error::FatalInstallError {
+            code,
+            detail: "Inno Setup cannot proceed until the system is restarted; restart Windows and retry the installation",
+            stderr,
+        });
+    }
     if extra_success.contains(&code) {
         return Ok(ExitOutcome::Success);
     }
@@ -1010,11 +1016,6 @@ pub fn classify_exit_code(
         },
         InstallerKind::InnoSetup => match code {
             0 => Ok(ExitOutcome::Success),
-            8 => Err(Error::FatalInstallError {
-                code,
-                detail: "Inno Setup cannot proceed until the system is restarted; restart Windows and retry the installation",
-                stderr,
-            }),
             2 | 5 => Err(Error::UserCancelled(code)),
             1 => Err(Error::FatalInstallError {
                 code,
@@ -1483,6 +1484,7 @@ fn run_planned(plan: &PlannedCommand) -> Result<Output, Error> {
     }
     cmd.stdin(Stdio::null())
         .max_output_bytes(MAX_CLI_OUTPUT_BYTES)
+        .fail_on_output_limit(true)
         .timeout(DEFAULT_INSTALLER_TIMEOUT)
         .output()
         .map_err(|err| Error::Io(crate::exec_err_to_io(err)))
@@ -1630,35 +1632,64 @@ fn metadata_is_link(meta: &fs::Metadata) -> bool {
 }
 
 fn ensure_safe_root(root: &Path) -> Result<(), Error> {
-    match fs::symlink_metadata(root) {
-        Ok(meta) => {
-            if metadata_is_link(&meta) {
-                return Err(Error::Zip(format!(
-                    "refusing to extract into symlink or reparse point `{}`",
-                    root.display()
-                )));
+    let absolute = if root.is_absolute() {
+        root.to_path_buf()
+    } else {
+        std::env::current_dir().map_err(Error::Io)?.join(root)
+    };
+    let mut current = PathBuf::new();
+    let mut saw_root = false;
+    for component in absolute.components() {
+        match component {
+            Component::Prefix(prefix) => current.push(prefix.as_os_str()),
+            Component::RootDir => {
+                current.push(component.as_os_str());
+                saw_root = true;
             }
-            if !meta.is_dir() {
-                return Err(Error::Io(io::Error::new(
-                    io::ErrorKind::NotADirectory,
-                    "target directory is not a directory",
-                )));
+            Component::CurDir => {}
+            Component::ParentDir => {
+                return Err(Error::Zip(
+                    "destination path must not contain `..`".to_owned(),
+                ));
             }
-            Ok(())
+            Component::Normal(segment) => {
+                current.push(segment);
+                match fs::symlink_metadata(&current) {
+                    Ok(meta) => {
+                        if metadata_is_link(&meta) {
+                            return Err(Error::Zip(format!(
+                                "refusing to extract into symlink or reparse point `{}`",
+                                current.display()
+                            )));
+                        }
+                        if !meta.is_dir() {
+                            return Err(Error::Io(io::Error::new(
+                                io::ErrorKind::NotADirectory,
+                                "target directory is not a directory",
+                            )));
+                        }
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                        fs::create_dir(&current).map_err(Error::Io)?;
+                        let meta = fs::symlink_metadata(&current).map_err(Error::Io)?;
+                        if metadata_is_link(&meta) || !meta.is_dir() {
+                            return Err(Error::Zip(format!(
+                                "unsafe target directory `{}`",
+                                current.display()
+                            )));
+                        }
+                    }
+                    Err(err) => return Err(Error::Io(err)),
+                }
+            }
         }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            fs::create_dir_all(root).map_err(Error::Io)?;
-            let meta = fs::symlink_metadata(root).map_err(Error::Io)?;
-            if metadata_is_link(&meta) || !meta.is_dir() {
-                return Err(Error::Zip(format!(
-                    "unsafe target directory `{}`",
-                    root.display()
-                )));
-            }
-            Ok(())
-        }
-        Err(err) => Err(Error::Io(err)),
     }
+    if !saw_root || current.as_os_str().is_empty() {
+        return Err(Error::Zip(
+            "target directory must be an absolute path".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 fn prepare_safe_parent_dirs(root: &Path, relative_parent: Option<&Path>) -> Result<(), Error> {

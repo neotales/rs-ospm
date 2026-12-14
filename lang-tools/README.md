@@ -42,6 +42,20 @@ cargo.install(&package)?;
 # fn main() {}
 ```
 
+## Provider-specific `QueryOptions::extra` keys
+
+Unknown keys are rejected by each backend rather than silently ignored. The
+keys implemented by this crate are:
+
+| Key | Type | Backend | Range / effect |
+| --- | --- | --- | --- |
+| `limit` | `u32` | `npm` search | `1..=250`, passed as npm's `--searchlimit` |
+| `limit` | `u32` | `cargo` search | `1..=100`, passed as Cargo's `--limit` |
+| `take` | `u32` | `dotnet` tool search | `1..=100`, passed as `--take` |
+
+`pnpm` search uses the typed `SearchOptions` builder instead of
+`QueryOptions::extra`.
+
 ## Features ⚙️
 
 - **Backends:** `bun`, `cabal`, `cargo`, `composer`, `deno`, `dotnet`, `gem`, `go`, `jbang`, `luarocks`, `mint`, `mix`, `npm`, `pipx`, `pnpm`, `rv`, `uv`

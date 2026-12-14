@@ -28,6 +28,7 @@ type GetErrno = unsafe extern "C" fn(*mut c_void) -> c_int;
 type GetString = unsafe extern "C" fn(*mut c_void) -> *const c_char;
 
 /// An error loading or querying libalpm.
+#[non_exhaustive]
 #[derive(Debug)]
 pub enum Error {
     /// A library or required symbol could not be loaded.

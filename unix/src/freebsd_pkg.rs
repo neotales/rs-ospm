@@ -2,9 +2,11 @@
 //!
 //! [`FreebsdPkg`] invokes `pkg` directly through `neotales-exec` without a
 //! shell. It covers the standard FreeBSD binary package lifecycle (`pkg query`
-//! for installed packages, `pkg rquery` for remote searches, `pkg install`,
-//! `pkg delete`, `pkg upgrade`, and `pkg update`). Privilege escalation is
-//! opt-in through [`FreebsdPkg::with_sudo`].
+//! for installed packages, `pkg search -i -q -S name` per `pkg-search(8)` for
+//! remote searches, `pkg install`, `pkg delete`, `pkg upgrade`, and `pkg
+//! update`). Privilege escalation is opt-in through [`FreebsdPkg::with_sudo`].
+//! Live FreeBSD host verification of the remote search path is deferred to a
+//! BSD CI runner because the Linux and Windows test lanes use offline fakes.
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
@@ -325,7 +327,17 @@ impl IsInstalled for FreebsdPkg {
 impl Search for FreebsdPkg {
     type Error = FreebsdPkgError;
 
-    /// Searches remote package catalogues using `pkg rquery '%n\t%v' <query>`.
+    /// Searches remote package catalogues using upstream `pkg-search(8)`.
+    ///
+    /// The command is `pkg search [-r <repo>] -i -q -S name -- <pattern>`:
+    /// `-i` is case-insensitive matching, `-q` prints one `<name>-<version>`
+    /// line per match, and `-S name` restricts matching to package names.
+    /// Options supplied in `QueryOptions::flags` (such as `-r <repo>`)
+    /// strictly precede `--` and the pattern. Each output line is split with
+    /// `rsplit_once('-')` because FreeBSD `PKGNAME` versions never contain a
+    /// hyphen while names such as `py311-pip` may. Exit status 0 with empty
+    /// stdout is a clean empty result; a non-zero status is an error. Live
+    /// verification on a FreeBSD host is deferred to a BSD runner.
     fn search(&self, query: &str, options: &QueryOptions) -> Result<Vec<Package>, Self::Error> {
         reject_query_extra(options)?;
         validate_query(query, false)?;
@@ -333,15 +345,18 @@ impl Search for FreebsdPkg {
         validate_flags(&options.flags)?;
         let output = self.bounded_capture(
             self.base_command()?
-                .args(["rquery", "-U"])
+                .arg("search")
                 .args(&options.flags)
-                .arg("%n\t%v")
-                .arg("--")
+                .args(["-i", "-q", "-S", "name", "--"])
                 .arg(query)
                 .env("LC_ALL", "C"),
         )?;
         let stdout = check_capture(output)?;
-        parse_search_rows(&stdout, query, options.version.as_deref())
+        Ok(parse_search_rows(
+            &stdout,
+            query,
+            options.version.as_deref(),
+        ))
     }
 }
 
@@ -486,12 +501,33 @@ fn parse_query_rows(
     parse_rows(stdout, query, wanted_ver, false)
 }
 
-fn parse_search_rows(
-    stdout: &str,
-    query: &str,
-    wanted_ver: Option<&str>,
-) -> Result<Vec<Package>, FreebsdPkgError> {
-    parse_rows(stdout, query, wanted_ver, true)
+fn parse_search_rows(stdout: &str, query: &str, wanted_ver: Option<&str>) -> Vec<Package> {
+    let q_lower = query.trim().to_ascii_lowercase();
+    let mut packages = Vec::new();
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some((name, version)) = trimmed.rsplit_once('-') else {
+            continue;
+        };
+        if name.is_empty() || version.is_empty() {
+            continue;
+        }
+        if !q_lower.is_empty() && !name.to_ascii_lowercase().contains(&q_lower) {
+            continue;
+        }
+        if wanted_ver.is_some_and(|wanted| wanted != version) {
+            continue;
+        }
+        packages.push(Package {
+            name: name.to_owned(),
+            version: version.to_owned(),
+            metadata: BTreeMap::new(),
+        });
+    }
+    packages
 }
 
 fn check(output: Output) -> Result<(), FreebsdPkgError> {

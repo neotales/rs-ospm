@@ -17,14 +17,51 @@ use neotales_ospm_lang_tools::mix::MixEscript;
 use neotales_ospm_lang_tools::rv::RvTool;
 use neotales_ospm_lang_tools::uv::UvTool;
 
+// Container tags are pinned by their multi-architecture index digests resolved
+// on 2026-12-14 with `docker buildx imagetools inspect <image>:<tag> --format
+// '{{.Manifest.Digest}}'`. The tag text cannot override the content digest.
+const UV_IMAGE: &str = "ghcr.io/astral-sh/uv";
+const UV_TAG: &str = "python3.12-bookworm-slim@sha256:e5b65587bce7de595f299855d7385fe7fca39b8a74baa261ba1b7147afa78e58";
+const RUBY_IMAGE: &str = "ruby";
+const RUBY_TAG: &str =
+    "3.3-slim@sha256:cda9dadf8f3f78c2e0021dc2932170ddf461ff1269ab96e0f931320a315c7b7c";
+const COMPOSER_IMAGE: &str = "composer";
+const COMPOSER_TAG: &str =
+    "2@sha256:7300b1d7254fa3d1db0d6b30f006f7898fc768f28db6720607cb66e59566032f";
+const ALPINE_IMAGE: &str = "alpine";
+const ALPINE_TAG: &str =
+    "3.21@sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab";
+const DOTNET_IMAGE: &str = "mcr.microsoft.com/dotnet/sdk";
+const DOTNET_TAG: &str =
+    "9.0-alpine@sha256:7bfcc502abdb2483b9b8d0ada3ac2b77fb888aa1824ffe0bb2ad400bc6a9b339";
+const TEMURIN_IMAGE: &str = "eclipse-temurin";
+const TEMURIN_TAG: &str =
+    "21-jdk@sha256:a23dfdaf46f0fed2a5332565fe504fc02cfe0149ca68f6a58722ab96020cf68d";
+const ELIXIR_IMAGE: &str = "elixir";
+const ELIXIR_TAG: &str =
+    "1.18-otp-27-slim@sha256:bd13dbe241726b81e44b2676ca09494fb8808dc77b005cf0ee20ac3e7029fc26";
+const HASKELL_IMAGE: &str = "haskell";
+const HASKELL_TAG: &str =
+    "9.6-slim@sha256:3abe1175a5466fe760ed90937b32b42be340281b6707dace6d5addea2148d05e";
+const UBUNTU_IMAGE: &str = "ubuntu";
+const UBUNTU_TAG: &str =
+    "24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391";
+
+// Pinned release artifacts verified by SHA-256 before extraction or execution.
+const JBANG_VERSION: &str = "0.145.0";
+const JBANG_LINUX_X64_SHA256: &str =
+    "8e6a9b6c74e7483e46fb85338e1e6f8fe7129b3e300316b323454b780d628e13";
+const RV_VERSION: &str = "0.7.2";
+const RV_LINUX_X64_SHA256: &str =
+    "b8279cd38eef705af1b8b273b356ec0a478e6d1023e1e89883a7249f177fd3e0";
+
 #[test]
 fn uv_tool_container_lifecycle() {
     if !common::opt_in_enabled("uv_tool_container_lifecycle") {
         return;
     }
 
-    let container =
-        common::start_sleep_container("ghcr.io/astral-sh/uv", "python3.12-bookworm-slim");
+    let container = common::start_sleep_container(UV_IMAGE, UV_TAG);
     let dir = tempfile::tempdir().expect("tempdir");
     let wrapper = common::write_wrapper(
         dir.path(),
@@ -59,7 +96,7 @@ fn gem_cli_container_lifecycle() {
         return;
     }
 
-    let container = common::start_sleep_container("ruby", "3.3-slim");
+    let container = common::start_sleep_container(RUBY_IMAGE, RUBY_TAG);
     let dir = tempfile::tempdir().expect("tempdir");
     let wrapper = common::write_wrapper(dir.path(), "gem", container.id(), "gem", &[]);
     let gem = Gem::with_executable(&wrapper);
@@ -92,7 +129,7 @@ fn composer_cli_container_lifecycle() {
         return;
     }
 
-    let container = common::start_sleep_container("composer", "2");
+    let container = common::start_sleep_container(COMPOSER_IMAGE, COMPOSER_TAG);
     let dir = tempfile::tempdir().expect("tempdir");
     let wrapper = common::write_wrapper(
         dir.path(),
@@ -133,7 +170,7 @@ fn luarocks_cli_container_lifecycle() {
         return;
     }
 
-    let container = common::start_sleep_container("alpine", "3.21");
+    let container = common::start_sleep_container(ALPINE_IMAGE, ALPINE_TAG);
     common::exec_shell(
         container.id(),
         "apk add --no-cache lua5.4 luarocks5.4 >/dev/null && ln -sf /usr/bin/luarocks-5.4 /usr/local/bin/luarocks || ln -sf \"$(command -v luarocks-5.4 || command -v luarocks)\" /usr/local/bin/luarocks",
@@ -172,7 +209,7 @@ fn dotnet_tool_container_lifecycle() {
         return;
     }
 
-    let container = common::start_sleep_container("mcr.microsoft.com/dotnet/sdk", "9.0-alpine");
+    let container = common::start_sleep_container(DOTNET_IMAGE, DOTNET_TAG);
     let dir = tempfile::tempdir().expect("tempdir");
     let wrapper = common::write_wrapper(
         dir.path(),
@@ -224,24 +261,34 @@ fn jbang_cli_container_lifecycle() {
         return;
     }
 
-    let container = common::start_sleep_container("eclipse-temurin", "21-jdk");
+    let container = common::start_sleep_container(TEMURIN_IMAGE, TEMURIN_TAG);
     common::exec_shell(
         container.id(),
-        "apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq curl unzip >/dev/null && curl -Ls https://sh.jbang.dev | bash -s - --version && cat <<'EOF' >/tmp/VaelgetHello.java\nclass VaelgetHello {\n    public static void main(String[] args) { System.out.println(\"hello\"); }\n}\nEOF",
+        &format!(
+            r#"apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq curl unzip >/dev/null && \
+curl -fsSL -o /tmp/jbang.zip https://github.com/jbangdev/jbang/releases/download/v{version}/jbang-{version}-linux-x64.zip && \
+printf '%s  %s\n' '{sha256}' /tmp/jbang.zip | sha256sum -c - && \
+unzip -q /tmp/jbang.zip -d /opt && \
+cat <<'EOF' >/tmp/VaelgetHello.java
+class VaelgetHello {{
+    public static void main(String[] args) {{ System.out.println("hello"); }}
+}}
+EOF"#,
+            version = JBANG_VERSION,
+            sha256 = JBANG_LINUX_X64_SHA256,
+        ),
+    );
+    let jbang_bin = format!("/opt/jbang-{JBANG_VERSION}/bin/jbang");
+    let jbang_path = format!(
+        "/root/.jbang/bin:/opt/jbang-{JBANG_VERSION}/bin:/usr/local/openjdk-21/bin:/usr/bin:/bin"
     );
     let dir = tempfile::tempdir().expect("tempdir");
     let wrapper = common::write_wrapper(
         dir.path(),
         "jbang",
         container.id(),
-        "/root/.jbang/bin/jbang",
-        &[
-            ("HOME", "/root"),
-            (
-                "PATH",
-                "/root/.jbang/bin:/usr/local/openjdk-21/bin:/usr/bin:/bin",
-            ),
-        ],
+        &jbang_bin,
+        &[("HOME", "/root"), ("PATH", jbang_path.as_str())],
     );
     let jbang = Jbang::with_executable(&wrapper).with_force(true);
     let app_ref = JbangAppRef::new("/tmp/VaelgetHello.java").expect("valid jbang ref");
@@ -268,7 +315,7 @@ fn mix_escript_container_lifecycle() {
         return;
     }
 
-    let container = common::start_sleep_container("elixir", "1.18-otp-27-slim");
+    let container = common::start_sleep_container(ELIXIR_IMAGE, ELIXIR_TAG);
     common::exec_shell(
         container.id(),
         "apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq ca-certificates >/dev/null && mix local.hex --force >/dev/null && mix local.rebar --force >/dev/null",
@@ -309,7 +356,7 @@ fn cabal_cli_container_query_and_search() {
         return;
     }
 
-    let container = common::start_sleep_container("haskell", "9.6-slim");
+    let container = common::start_sleep_container(HASKELL_IMAGE, HASKELL_TAG);
     let dir = tempfile::tempdir().expect("tempdir");
     let wrapper = common::write_wrapper(
         dir.path(),
@@ -343,10 +390,19 @@ fn rv_tool_container_smoke() {
         return;
     }
 
-    let container = common::start_sleep_container("ubuntu", "24.04");
+    let container = common::start_sleep_container(UBUNTU_IMAGE, UBUNTU_TAG);
     common::exec_shell(
         container.id(),
-        "apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq curl ca-certificates xz-utils >/dev/null && curl -LsSf https://rv.dev/install | sh && /root/.local/bin/rv ruby install 3.4",
+        &format!(
+            r#"apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq curl ca-certificates xz-utils >/dev/null && \
+curl -fsSL -o /tmp/rv.tar.xz https://github.com/spinel-coop/rv/releases/download/v{version}/rv-x86_64-unknown-linux-gnu.tar.xz && \
+printf '%s  %s\n' '{sha256}' /tmp/rv.tar.xz | sha256sum -c - && \
+mkdir -p /root/.local/bin && \
+tar -xJf /tmp/rv.tar.xz --strip-components=1 -C /root/.local/bin && \
+/root/.local/bin/rv ruby install 3.4"#,
+            version = RV_VERSION,
+            sha256 = RV_LINUX_X64_SHA256,
+        ),
     );
     let dir = tempfile::tempdir().expect("tempdir");
     let wrapper = common::write_wrapper(

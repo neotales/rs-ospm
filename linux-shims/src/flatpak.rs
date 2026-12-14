@@ -41,6 +41,7 @@ pub enum FlatpakScope {
 }
 
 /// Error loading or querying `libflatpak`.
+#[non_exhaustive]
 #[derive(Debug)]
 pub enum Error {
     /// Shared library or required symbol could not be loaded.

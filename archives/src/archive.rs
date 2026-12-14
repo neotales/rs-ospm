@@ -13,9 +13,10 @@
 //!   tar bytes read in one install, including skipped members, headers,
 //!   padding, and metadata. The executable and optional archive-script scans
 //!   share this budget.
-//! - **ZIP metadata:** `MAX_ZIP_ENTRIES` (65,536) bounds the central-directory
-//!   entry count; duplicate member names are rejected. Each entry name is
-//!   charged to the scan budget.
+//! - **ZIP metadata:** the `zip` parser bounds central-directory
+//!   pre-allocation before entries are parsed; `MAX_ZIP_ENTRIES` (65,536)
+//!   bounds the parsed entry count, and duplicate member names are rejected.
+//!   Each entry name is charged to the scan budget.
 //! - **Tar metadata:** [`DEFAULT_METADATA_LIMIT`] (64 KiB) caps one GNU
 //!   long-name or long-link body; PAX extended headers and GNU sparse members
 //!   are rejected, and the XZ decoder has a 128 MiB memory cap.
@@ -1113,6 +1114,71 @@ impl BinaryInstallRequest {
     }
 }
 
+fn metadata_is_link(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    let reparse_point = {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    };
+    #[cfg(not(windows))]
+    let reparse_point = false;
+    meta.file_type().is_symlink() || reparse_point
+}
+
+/// Walk every existing ancestor of `dir` from the filesystem root/prefix down,
+/// rejecting symlinks and Windows reparse points before any file is staged or
+/// persisted.
+fn validate_destination_dir(dir: &Path) -> Result<(), InstallError> {
+    let absolute = if dir.is_absolute() {
+        dir.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(dir)
+    };
+    let mut current = PathBuf::new();
+    let mut saw_root = false;
+    for component in absolute.components() {
+        match component {
+            Component::Prefix(prefix) => current.push(prefix.as_os_str()),
+            Component::RootDir => {
+                current.push(component.as_os_str());
+                saw_root = true;
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                return Err(InstallError::Invalid(
+                    "destination directory must not contain `..`",
+                ));
+            }
+            Component::Normal(segment) => {
+                current.push(segment);
+                match std::fs::symlink_metadata(&current) {
+                    Ok(meta) => {
+                        if metadata_is_link(&meta) {
+                            return Err(InstallError::Invalid(
+                                "destination directory contains a symlink or reparse point",
+                            ));
+                        }
+                        if !meta.is_dir() {
+                            return Err(InstallError::Io(io::Error::new(
+                                io::ErrorKind::NotADirectory,
+                                "destination directory component is not a directory",
+                            )));
+                        }
+                    }
+                    Err(err) => return Err(InstallError::Io(err)),
+                }
+            }
+        }
+    }
+    if !saw_root {
+        return Err(InstallError::Invalid(
+            "destination directory must be an absolute path",
+        ));
+    }
+    Ok(())
+}
+
 fn validate_binary_request(request: &BinaryInstallRequest) -> Result<[u8; 32], InstallError> {
     let name = request.binary_name.as_str();
     if name.is_empty()
@@ -1137,6 +1203,7 @@ fn validate_binary_request(request: &BinaryInstallRequest) -> Result<[u8; 32], I
 /// disabled executable permissions.
 pub fn install_https_binary(request: &BinaryInstallRequest) -> Result<PathBuf, InstallError> {
     let _ = validate_binary_request(request)?;
+    validate_destination_dir(&request.destination_dir)?;
     let Some(url) = request.url.as_deref() else {
         return Err(InstallError::Invalid(
             "binary install request has no HTTPS URL",
@@ -1179,6 +1246,7 @@ pub fn install_binary_reader(
     request: &BinaryInstallRequest,
 ) -> Result<PathBuf, InstallError> {
     let expected = validate_binary_request(request)?;
+    validate_destination_dir(&request.destination_dir)?;
     let mut staged = NamedTempFile::new_in(&request.destination_dir)?;
     write_bounded_verified(reader, request.max_download_bytes, &expected, &mut staged)?;
     staged.as_file().flush()?;
@@ -1251,6 +1319,7 @@ fn install_inner(file: &mut File, options: &InstallOptions) -> Result<PathBuf, I
         validate_name(name)?;
     }
     let scan = ScanBudget::new(options.max_scan_bytes);
+    validate_destination_dir(&options.target_dir)?;
     let mut staged = NamedTempFile::new_in(&options.target_dir)?;
     let mut script_stage: Option<(Matcher, tempfile::TempDir, NamedTempFile)> =
         match &options.archive_script {

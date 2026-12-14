@@ -65,7 +65,7 @@ fn rejects_unsupported_security_features() {
             &format!("    {field}\n    format: tar.gz"),
         );
         assert!(
-            matches!(Registry::parse(&yaml), Err(Error::Yaml(_))),
+            matches!(Registry::parse(&yaml), Err(Error::YamlParse(_))),
             "{field} must be rejected"
         );
     }
@@ -74,7 +74,7 @@ fn rejects_unsupported_security_features() {
         "    format: tar.gz",
         "    checksum:\n      type: github_release\n      cosign:\n        enabled: true\n    format: tar.gz",
     );
-    assert!(matches!(Registry::parse(&yaml), Err(Error::Yaml(_))));
+    assert!(matches!(Registry::parse(&yaml), Err(Error::YamlParse(_))));
 
     for field in [
         "cosign",
@@ -90,7 +90,7 @@ fn rejects_unsupported_security_features() {
             ),
         );
         assert!(
-            matches!(Registry::parse(&yaml), Err(Error::Yaml(_))),
+            matches!(Registry::parse(&yaml), Err(Error::YamlParse(_))),
             "checksum.{field} must be rejected"
         );
     }
@@ -99,13 +99,13 @@ fn rejects_unsupported_security_features() {
         "    format: tar.gz",
         "    version_constraint: \"false\"\n    version_overrides:\n      - version_constraint: \"true\"\n        github_artifact_attestations:\n          enabled: true\n    format: tar.gz",
     );
-    assert!(matches!(Registry::parse(&yaml), Err(Error::Yaml(_))));
+    assert!(matches!(Registry::parse(&yaml), Err(Error::YamlParse(_))));
 
     let yaml = BASIC.replace(
         "      - goos: windows\n        format: zip",
         "      - goos: windows\n        format: zip\n        slsa_provenance:\n          enabled: true",
     );
-    assert!(matches!(Registry::parse(&yaml), Err(Error::Yaml(_))));
+    assert!(matches!(Registry::parse(&yaml), Err(Error::YamlParse(_))));
 }
 
 #[test]
@@ -751,13 +751,21 @@ fn install_rejects_cross_target_before_network() {
 fn rejects_oversized_deep_and_anchor_heavy_yaml() {
     let oversized = "a".repeat(16 * 1024 * 1024 + 1);
     match Registry::parse(&oversized) {
-        Err(Error::Yaml(message)) => assert!(message.contains("size limit"), "{message}"),
+        Err(Error::RegistryTooLarge { limit }) => {
+            assert_eq!(limit, 16 * 1024 * 1024);
+            assert!(
+                Error::RegistryTooLarge { limit }
+                    .to_string()
+                    .contains("size limit")
+            );
+        }
         other => panic!("expected size-limit error, got {other:?}"),
     }
 
     let deep = format!("packages: {}1{}", "[".repeat(64), "]".repeat(64));
     match Registry::parse(&deep) {
-        Err(Error::Yaml(message)) => {
+        Err(Error::YamlParse(error)) => {
+            let message = error.to_string();
             let lower = message.to_ascii_lowercase();
             assert!(
                 lower.contains("depth") || lower.contains("budget") || lower.contains("recursion"),
@@ -773,7 +781,8 @@ fn rejects_oversized_deep_and_anchor_heavy_yaml() {
         anchored.push_str(&format!("      - &a{index} word\n"));
     }
     match Registry::parse(&anchored) {
-        Err(Error::Yaml(message)) => {
+        Err(Error::YamlParse(error)) => {
+            let message = error.to_string();
             let lower = message.to_ascii_lowercase();
             assert!(
                 lower.contains("anchor") || lower.contains("budget"),
@@ -789,7 +798,8 @@ fn rejects_oversized_deep_and_anchor_heavy_yaml() {
         aliased.push_str("      - *base\n");
     }
     match Registry::parse(&aliased) {
-        Err(Error::Yaml(message)) => {
+        Err(Error::YamlParse(error)) => {
+            let message = error.to_string();
             let lower = message.to_ascii_lowercase();
             assert!(
                 lower.contains("alias") || lower.contains("budget"),
@@ -801,7 +811,11 @@ fn rejects_oversized_deep_and_anchor_heavy_yaml() {
 }
 
 #[test]
-fn aqua_error_source_exposes_github_cause() {
+fn aqua_error_source_exposes_github_and_yaml_causes() {
     let error = Error::Github(neotales_ospm_archives::github::Error::ResponseTooLarge);
+    assert!(std::error::Error::source(&error).is_some());
+
+    let error = Registry::parse("packages: [").unwrap_err();
+    assert!(matches!(error, Error::YamlParse(_)), "got {error:?}");
     assert!(std::error::Error::source(&error).is_some());
 }

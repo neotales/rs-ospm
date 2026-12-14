@@ -313,7 +313,7 @@ fn search_passes_limit_and_query_after_separator() {
          JSON\n",
     );
     let pnpm = Pnpm::with_executable(&executable);
-    let options = SearchOptions { limit: Some(5) };
+    let options = SearchOptions::new().with_limit(5);
 
     let results = invoke(|| pnpm.search("-example", &options)).unwrap();
 

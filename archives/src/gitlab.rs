@@ -159,6 +159,10 @@ fn ensure_success(status: reqwest::StatusCode) -> Result<(), Error> {
 }
 
 /// Blocking GitLab API client.
+///
+/// Requests use anonymous, unauthenticated API access and are therefore subject
+/// to GitLab's public rate limits; a rate-limit response surfaces as
+/// [`Error::Status`]. No authentication token configuration is provided.
 #[derive(Clone, Debug)]
 pub struct Gitlab {
     api: reqwest::Url,

@@ -47,6 +47,20 @@ println!("Installed formulae: {}", installed.formulae.len());
 - `freebsd-ports`: FreeBSD `pkg` / ports tree source-build integration
 - `pkgin`: NetBSD pkgsrc binary package manager (`pkgin`, opt-in `with_assume_yes(true)` for `-y`)
 
+### FreeBSD `pkg` remote search
+
+`FreebsdPkg::search` follows upstream `pkg-search(8)` and invokes
+`pkg search [-r <repo>] -i -q -S name -- <pattern>`. `-i` selects
+case-insensitive matching, `-q` prints one `<name>-<version>` line per match,
+and `-S name` restricts matching to package names. Options from
+`QueryOptions::flags` (such as `-r <repo>`) strictly precede `--` and the
+pattern. Output lines are split with `rsplit_once('-')` because FreeBSD
+`PKGNAME` versions never contain `-` while names such as `py311-pip` may. A
+successful exit with empty stdout returns an empty result, while a non-zero
+exit status is returned as an error. Offline fixtures cover the parser and
+argument order in this repository; live FreeBSD host verification of the
+remote search command is deferred to a BSD CI runner.
+
 ### NetBSD `pkgin` bulk upgrades
 
 Upstream NetBSD `pkgin upgrade <pkg>` ignores the package operand and upgrades the

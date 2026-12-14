@@ -6,36 +6,25 @@ use neotales_ospm_linux::flatpak::{Error, Flatpak, FlatpakScope};
 #[test]
 fn flatpak_client_rejects_nul_path_and_missing_shim() {
     let abs_missing = std::env::temp_dir().join("nonexistent-flatpak-shim-vaelget.so");
+    let abs_lib = if cfg!(windows) {
+        r"C:\Windows\System32\libflatpak.so.0"
+    } else {
+        "/usr/lib64/libflatpak.so.0"
+    };
 
     // SAFETY: Testing input validation without loading any library.
     let nul_res = unsafe { Flatpak::load(&abs_missing, "bad\0path", FlatpakScope::System) };
     assert!(matches!(nul_res, Err(Error::InvalidInput)));
 
     // SAFETY: Nonexistent path cannot execute code.
-    let rel_res = unsafe {
-        Flatpak::load(
-            "relative-flatpak-shim.so",
-            "/usr/lib64/libflatpak.so.0",
-            FlatpakScope::User,
-        )
-    };
+    let rel_res = unsafe { Flatpak::load("relative-flatpak-shim.so", abs_lib, FlatpakScope::User) };
     assert!(matches!(rel_res, Err(Error::InvalidInput)));
 
     // SAFETY: Nonexistent path cannot execute code.
-    let load_res = unsafe {
-        Flatpak::load(
-            &abs_missing,
-            "/usr/lib64/libflatpak.so.0",
-            FlatpakScope::User,
-        )
-    };
+    let load_res = unsafe { Flatpak::load(&abs_missing, abs_lib, FlatpakScope::User) };
     assert!(matches!(load_res, Err(Error::Load(_))));
 
-    for valid in [
-        "libflatpak.so.0",
-        "libflatpak.so",
-        "/usr/lib64/libflatpak.so.0",
-    ] {
+    for valid in ["libflatpak.so.0", "libflatpak.so", abs_lib] {
         // SAFETY: Nonexistent shim path cannot execute code.
         let res = unsafe { Flatpak::load(&abs_missing, valid, FlatpakScope::User) };
         assert!(matches!(res, Err(Error::Load(_))), "{valid}: {res:?}");

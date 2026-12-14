@@ -47,32 +47,36 @@ fn windows_runner_chocolatey_and_winget_readonly() {
         Err(err) => panic!("unexpected WingetNative COM error: {err}"),
     }
 
-    if command_exists("choco") {
-        let choco = Chocolatey::new();
-        let installed = choco
-            .list("", &QueryOptions::default())
-            .expect("choco list");
-        assert!(
-            !installed.is_empty(),
-            "expected choco installed packages on Windows runner"
-        );
-        let _ = choco
-            .search("7zip", &QueryOptions::default())
-            .expect("choco search 7zip");
-    }
+    assert!(
+        command_exists("choco"),
+        "{OPT_IN}=1 requires the `choco` host runner tool on Windows"
+    );
+    let choco = Chocolatey::new();
+    let installed = choco
+        .list("", &QueryOptions::default())
+        .expect("choco list");
+    assert!(
+        !installed.is_empty(),
+        "expected choco installed packages on Windows runner"
+    );
+    let _ = choco
+        .search("7zip", &QueryOptions::default())
+        .expect("choco search 7zip");
 
-    if command_exists("winget") {
-        let winget = Winget::new()
-            .with_accept_agreements(true)
-            .with_disable_interactivity(true);
-        let listed = winget
-            .list("", &QueryOptions::default())
-            .expect("winget list");
-        assert!(
-            !listed.is_empty(),
-            "expected winget installed packages on Windows runner"
-        );
-    }
+    assert!(
+        command_exists("winget"),
+        "{OPT_IN}=1 requires the `winget` host runner tool on Windows"
+    );
+    let winget = Winget::new()
+        .with_accept_agreements(true)
+        .with_disable_interactivity(true);
+    let listed = winget
+        .list("", &QueryOptions::default())
+        .expect("winget list");
+    assert!(
+        !listed.is_empty(),
+        "expected winget installed packages on Windows runner"
+    );
 }
 
 #[cfg(target_os = "macos")]
@@ -85,12 +89,14 @@ fn macos_runner_optional_tools_readonly() {
     use neotales_ospm_core::{List, QueryOptions};
     use neotales_ospm_unix::macports_cli::MacPorts;
 
-    if command_exists("port") {
-        let port = MacPorts::new();
-        let _ = port
-            .list("", &QueryOptions::default())
-            .expect("port installed");
-    }
+    assert!(
+        command_exists("port"),
+        "{OPT_IN}=1 requires the `port` (MacPorts) host runner tool on macOS"
+    );
+    let port = MacPorts::new();
+    let _ = port
+        .list("", &QueryOptions::default())
+        .expect("port installed");
 }
 
 #[test]

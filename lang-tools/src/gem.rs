@@ -1,4 +1,8 @@
 //! Explicit process-based RubyGems (`gem`) executable installation backend.
+//!
+//! RubyGems treats `--` as the separator for native-extension build arguments,
+//! not as an option terminator, so package operands are passed directly after
+//! strict validation rather than after `--`.
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
@@ -138,6 +142,7 @@ impl Install for Gem {
         if let Some(key) = options.extra.keys().next() {
             return Err(GemError::UnsupportedOption(key.clone()));
         }
+        validate_query(package.as_str(), false)?;
         validate_cli_flags_str(&options.flags).map_err(|msg| {
             GemError::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, msg))
         })?;
@@ -150,7 +155,7 @@ impl Install for Gem {
             validate_version(version)?;
             cmd = cmd.args(["-v", version]);
         }
-        cmd = cmd.args(&options.flags).arg("--").arg(package.as_str());
+        cmd = cmd.args(&options.flags).arg(package.as_str());
         check(bound_status(cmd).map_err(GemError::Io)?)
     }
 }
@@ -169,6 +174,7 @@ impl Remove for Gem {
         if options.version.is_some() {
             return Err(GemError::UnsupportedOption("version".into()));
         }
+        validate_query(package.as_str(), false)?;
         validate_cli_flags_str(&options.flags).map_err(|msg| {
             GemError::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, msg))
         })?;
@@ -176,7 +182,6 @@ impl Remove for Gem {
             self.command()
                 .args(["uninstall", "--all", "--executables"])
                 .args(&options.flags)
-                .arg("--")
                 .arg(package.as_str()),
         )
         .map_err(GemError::Io)?;
@@ -198,6 +203,7 @@ impl Update for Gem {
         if options.version.is_some() {
             return Err(GemError::UnsupportedOption("version".into()));
         }
+        validate_query(package.as_str(), false)?;
         validate_cli_flags_str(&options.flags).map_err(|msg| {
             GemError::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, msg))
         })?;
@@ -208,7 +214,6 @@ impl Update for Gem {
         cmd = cmd
             .arg("--no-document")
             .args(&options.flags)
-            .arg("--")
             .arg(package.as_str());
         check(bound_status(cmd).map_err(GemError::Io)?)
     }
@@ -253,7 +258,6 @@ impl Search for Gem {
             self.command()
                 .args(["search", "--remote"])
                 .args(&options.flags)
-                .arg("--")
                 .arg(query)
                 .env("LC_ALL", "C"),
         )

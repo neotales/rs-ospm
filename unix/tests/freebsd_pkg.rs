@@ -169,8 +169,9 @@ fn freebsd_pkg_query_list_is_installed_search_and_filters() {
     assert_eq!(filtered.len(), 1);
 
     let search_fake = FakeBin::new(
-        "ripgrep\t14.1.0\n\
-         ripgrep-all\t0.10.6\n",
+        "ripgrep-14.1.0\n\
+         ripgrep-all-0.10.6\n\
+         py311-pip-24.0\n",
         "",
         0,
     );
@@ -178,28 +179,69 @@ fn freebsd_pkg_query_list_is_installed_search_and_filters() {
     let hits = retry(|| searcher.search("ripgrep", &QueryOptions::default())).unwrap();
     assert_eq!(
         search_fake.args(),
-        vec!["rquery", "-U", "%n\t%v", "--", "ripgrep"]
+        vec!["search", "-i", "-q", "-S", "name", "--", "ripgrep"]
     );
     assert_eq!(hits.len(), 2);
     assert_eq!(hits[0].name, "ripgrep");
+    assert_eq!(hits[0].version, "14.1.0");
+    assert_eq!(hits[1].name, "ripgrep-all");
     assert_eq!(hits[1].version, "0.10.6");
     let versioned =
         retry(|| searcher.search("ripgrep", &QueryOptions::new().with_version("0.10.6"))).unwrap();
     assert_eq!(versioned.len(), 1);
+    assert_eq!(versioned[0].name, "ripgrep-all");
 
-    let search_style = FakeBin::new(
-        "ripgrep-14.1.0        Fast line-oriented search tool\n",
-        "",
-        0,
-    );
-    let search_style_pkg = FreebsdPkg::with_executable(search_style.path());
-    let hits = retry(|| search_style_pkg.search("Fast", &QueryOptions::default())).unwrap();
-    assert_eq!(hits.len(), 1);
-    assert_eq!(hits[0].name, "ripgrep");
+    let python_hits = retry(|| searcher.search("py311", &QueryOptions::default())).unwrap();
+    assert_eq!(python_hits.len(), 1);
+    assert_eq!(python_hits[0].name, "py311-pip");
+    assert_eq!(python_hits[0].version, "24.0");
+
+    let flagged = retry(|| {
+        searcher.search(
+            "ripgrep",
+            &QueryOptions::new().with_flag("--repository=pkg"),
+        )
+    })
+    .unwrap();
     assert_eq!(
-        hits[0].metadata["description"],
-        "Fast line-oriented search tool"
+        search_fake.args(),
+        vec![
+            "search",
+            "--repository=pkg",
+            "-i",
+            "-q",
+            "-S",
+            "name",
+            "--",
+            "ripgrep"
+        ]
     );
+    assert_eq!(flagged.len(), 2);
+}
+
+#[test]
+fn freebsd_pkg_search_empty_success_and_nonzero_failure_are_distinct() {
+    let empty_fake = FakeBin::new("", "", 0);
+    let empty_pkg = FreebsdPkg::with_executable(empty_fake.path());
+    let hits = retry(|| empty_pkg.search("nothing-matches", &QueryOptions::default())).unwrap();
+    assert!(hits.is_empty());
+    assert_eq!(
+        empty_fake.args(),
+        vec!["search", "-i", "-q", "-S", "name", "--", "nothing-matches"]
+    );
+
+    let failing = FakeBin::new("", "repository catalog unavailable\n", 1);
+    let failing_pkg = FreebsdPkg::with_executable(failing.path());
+    let error = retry(|| failing_pkg.search("ripgrep", &QueryOptions::default())).unwrap_err();
+    match error {
+        FreebsdPkgError::CommandFailed { stderr, .. } => {
+            assert!(
+                String::from_utf8_lossy(&stderr).contains("catalog unavailable"),
+                "unexpected stderr: {stderr:?}"
+            );
+        }
+        other => panic!("expected CommandFailed, got {other:?}"),
+    }
 }
 
 #[test]

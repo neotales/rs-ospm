@@ -35,7 +35,12 @@ fn pacman_client_rejects_relative_or_unsafe_native_library_paths() {
         unsafe { Pacman::load("relative-shim.so", "libalpm.so.16", "/", "/var/lib/pacman/") };
     assert!(matches!(rel_shim, Err(Error::InvalidInput)));
 
-    for valid in ["libalpm.so.16", "libalpm.so", "/usr/lib/libalpm.so.16"] {
+    let abs_lib = if cfg!(windows) {
+        r"C:\Windows\System32\libalpm.so.16"
+    } else {
+        "/usr/lib/libalpm.so.16"
+    };
+    for valid in ["libalpm.so.16", "libalpm.so", abs_lib] {
         // SAFETY: Nonexistent shim path cannot execute code.
         let res = unsafe { Pacman::load(&abs_missing, valid, "/", "/var/lib/pacman/") };
         assert!(matches!(res, Err(Error::Load(_))), "{valid}: {res:?}");

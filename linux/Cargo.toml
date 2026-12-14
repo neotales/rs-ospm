@@ -37,6 +37,9 @@ flatpak-cli = ["dep:neotales-exec"]
 flatpak-native = ["dep:libloading"]
 pacman-cli = ["dep:neotales-exec"]
 pacman-native = ["dep:libloading"]
+# Convenience alias for the RPM-family CLI backends (dnf and yum share the
+# internal rpm_cli helpers).
+rpm-cli = ["dnf-cli", "yum-cli"]
 rpm-native = ["dep:libloading"]
 yum-cli = ["dep:neotales-exec"]
 zypper-cli = ["dep:neotales-exec"]

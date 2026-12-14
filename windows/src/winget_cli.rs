@@ -557,7 +557,11 @@ fn parse_table(stdout: &str, query: &str, wanted_ver: Option<&str>) -> Vec<Packa
     let lines: Vec<String> = stdout
         .split('\n')
         .map(|line| {
-            let segment = line.rsplit('\r').next().unwrap_or(line);
+            // Strip the CRLF carriage return before splitting on carriage-return
+            // progress overwrites. Otherwise a `foo\r\n` row becomes `foo\r`,
+            // and `rsplit('\r').next()` discards it as an empty segment.
+            let normalized = line.strip_suffix('\r').unwrap_or(line);
+            let segment = normalized.rsplit('\r').next().unwrap_or(normalized);
             segment.trim_end().to_owned()
         })
         .collect();

@@ -283,3 +283,39 @@ fn winget_rejects_switches_untrimmed_flags_and_metacharacters_and_redacts_stderr
         other => panic!("expected CommandFailed, got {other:?}"),
     }
 }
+
+#[test]
+fn parses_lf_crlf_and_progress_overwritten_localized_tables() {
+    let fixtures = [
+        (
+            "lf",
+            "Nom        Identifiant    Version\n\
+             -------------------------------------------\n\
+             Foo Tool   Vendor.Foo     1.2.3\n",
+        ),
+        (
+            "crlf",
+            "Nom        Identifiant    Version\r\n\
+             -------------------------------------------\r\n\
+             Foo Tool   Vendor.Foo     1.2.3\r\n",
+        ),
+        (
+            "progress-prefixed",
+            "Recherche...\rNom        Identifiant    Version\r\n\
+             -------------------------------------------\r\n\
+             Chargement...\rFoo Tool   Vendor.Foo     1.2.3\r\n",
+        ),
+    ];
+    for (label, stdout) in fixtures {
+        let fake = FakeBin::new(stdout);
+        let winget = Winget::with_executable(fake.path());
+        let listed = retry(|| winget.list("", &QueryOptions::default())).unwrap();
+        assert_eq!(listed.len(), 1, "fixture {label}: {listed:?}");
+        assert_eq!(listed[0].name, "Vendor.Foo", "fixture {label}");
+        assert_eq!(listed[0].version, "1.2.3", "fixture {label}");
+        assert_eq!(
+            listed[0].metadata["display_name"], "Foo Tool",
+            "fixture {label}"
+        );
+    }
+}

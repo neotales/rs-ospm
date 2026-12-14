@@ -64,10 +64,11 @@ fn live_verified_archive_install_when_configured() {
         .and_then(|d| d.strip_prefix("sha256:"))
         .expect("the selected smoke-test asset must have a SHA-256 digest");
     let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
     let options = InstallOptions::new(
         Format::TarGz,
         Selector::Regex("(^|/)rg$".into()),
-        dir.path(),
+        &root,
         digest,
     );
     let selected = AssetOptions::new().with_template(asset.name.clone());

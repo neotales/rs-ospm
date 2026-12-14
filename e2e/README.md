@@ -13,7 +13,8 @@ dependencies (`testcontainers = "=0.29.2"` and `tempfile` are Unix-gated).
   shell scripts.
 - Rust 1.100.0, the repository toolchain.
 - Container network egress to each image's package sources for setup and
-  package installation.
+  package installation. Container image tags in `apt`, `dnf`, and
+  `language_tools` are pinned by multi-architecture `@sha256:` index digests.
 
 No host package command is run. There is no `sudo`, no privileged container, no
 bind mount and no published port.
@@ -92,7 +93,7 @@ the wrapper directory.
 
 ### `tests/dnf.rs` — Fedora DNF container lifecycle
 
-Uses `fedora:41` to drive `Dnf` through `update_sources`, `search`, `list`,
+Uses `fedora:41` pinned by index digest to drive `Dnf` through `update_sources`, `search`, `list`,
 `is_installed`, `install` (`ed`), and `remove` using a `dnf` wrapper around
 `docker exec`. `Dnf::with_executable` plus `with_assume_yes(true)` is the
 documented injection surface.
@@ -110,13 +111,15 @@ Drives each language backend through its injected executable wrapper:
   `install`, `is_installed`, `list`, `remove`).
 - `DotnetTool` on `mcr.microsoft.com/dotnet/sdk:9.0-alpine` (`search`, `install`,
   `is_installed`, `list`, `update`, `remove`).
-- `Jbang` on `eclipse-temurin:21-jdk` (bootstraps `jbang`, then `install`,
-  `is_installed`, `list`, `uninstall`).
+- `Jbang` on `eclipse-temurin:21-jdk` (downloads the pinned `jbang` release
+  ZIP, verifies its SHA-256 with `sha256sum -c` before extraction, then
+  `install`, `is_installed`, `list`, `uninstall`).
 - `MixEscript` on `elixir:1.18-otp-27-slim` (installs hex/rebar, then `install`,
   `is_installed`, `list`, `remove`).
 - `Cabal` on `haskell:9.6-slim` (`update_sources`, `search`, `list`).
-- `RvTool` on `ubuntu:24.04` (installs `rv` and Ruby 3.4, then `list`,
-  `install`, `is_installed`, `remove`).
+- `RvTool` on `ubuntu:24.04` (downloads the pinned `rv` release tarball,
+  verifies its SHA-256 with `sha256sum -c` before extraction, installs Ruby 3.4,
+  then `list`, `install`, `is_installed`, `remove`).
 
 Setup shell commands run with `docker exec` inside the disposable container;
 the backend itself only sees the wrapper executable.

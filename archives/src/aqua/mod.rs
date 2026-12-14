@@ -350,7 +350,12 @@ pub struct Plan {
 #[derive(Debug)]
 pub enum Error {
     /// Registry YAML is malformed or contains unsupported fields.
-    Yaml(String),
+    YamlParse(serde_saphyr::Error),
+    /// Registry YAML exceeded the local byte limit before parsing.
+    RegistryTooLarge {
+        /// Maximum accepted YAML byte length.
+        limit: usize,
+    },
     /// Requested package was not found or was duplicated.
     Package,
     /// The recipe cannot be represented by this implementation.
@@ -363,7 +368,10 @@ pub enum Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Yaml(e) => write!(f, "invalid or unsupported registry: {e}"),
+            Self::YamlParse(e) => write!(f, "invalid or unsupported registry: {e}"),
+            Self::RegistryTooLarge { limit } => {
+                write!(f, "registry YAML exceeds the {limit}-byte size limit")
+            }
             Self::Package => f.write_str("registry package missing or ambiguous"),
             Self::Unsupported(e) => write!(f, "unsupported registry recipe: {e}"),
             Self::Target(e) => write!(f, "unsupported installation target: {e}"),
@@ -375,7 +383,11 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Github(error) => Some(error),
-            Self::Yaml(_) | Self::Package | Self::Unsupported(_) | Self::Target(_) => None,
+            Self::YamlParse(error) => Some(error),
+            Self::RegistryTooLarge { .. }
+            | Self::Package
+            | Self::Unsupported(_)
+            | Self::Target(_) => None,
         }
     }
 }
@@ -434,10 +446,11 @@ impl Registry {
     /// rejected here, including when nested in a checksum block.
     pub fn parse(yaml: &str) -> Result<Self, Error> {
         if yaml.len() > MAX_REGISTRY_YAML_BYTES {
-            return Err(Error::Yaml("registry YAML exceeds size limit".to_owned()));
+            return Err(Error::RegistryTooLarge {
+                limit: MAX_REGISTRY_YAML_BYTES,
+            });
         }
-        serde_saphyr::from_str_with_options(yaml, registry_yaml_options())
-            .map_err(|e| Error::Yaml(e.to_string()))
+        serde_saphyr::from_str_with_options(yaml, registry_yaml_options()).map_err(Error::YamlParse)
     }
 
     /// Select one recipe by its `owner/repository` identifier.

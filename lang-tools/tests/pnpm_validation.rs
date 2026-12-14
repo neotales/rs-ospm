@@ -32,7 +32,7 @@ fn invalid_search_query_and_limit_are_rejected_before_spawning() {
         PnpmError::InvalidQuery
     ));
     assert!(matches!(
-        pnpm.search("example", &SearchOptions { limit: Some(0) })
+        pnpm.search("example", &SearchOptions::new().with_limit(0))
             .unwrap_err(),
         PnpmError::InvalidLimit
     ));

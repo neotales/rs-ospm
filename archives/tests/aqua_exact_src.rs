@@ -26,7 +26,7 @@ fn tar_fixture(entries: &[(&str, &[u8])]) -> Vec<u8> {
 /// Plan and install one member from an archive containing both names.
 fn install_member(src: &str) -> (String, Vec<u8>) {
     let root = tempfile::tempdir().unwrap();
-    let out = root.path().join("out");
+    let out = root.path().canonicalize().unwrap().join("out");
     fs::create_dir(&out).unwrap();
 
     let yaml = format!(

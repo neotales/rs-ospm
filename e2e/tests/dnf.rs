@@ -10,7 +10,10 @@ use neotales_ospm_core::{
 use neotales_ospm_linux::dnf_cli::Dnf;
 
 const DNF_IMAGE: &str = "fedora";
-const DNF_TAG: &str = "41";
+/// `fedora:41` multi-architecture index digest, resolved on 2026-12-14 with
+/// `docker buildx imagetools inspect fedora:41 --format '{{.Manifest.Digest}}'`.
+/// The tag text cannot override the content digest.
+const DNF_TAG: &str = "41@sha256:f1a3fab47bcb3c3ddf3135d5ee7ba8b7b25f2e809a47440936212a3a50957f3d";
 
 #[test]
 fn dnf_container_lifecycle() {

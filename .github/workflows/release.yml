@@ -98,7 +98,7 @@ jobs:
           for features in apt-cli apt-native pacman-native flatpak-native rpm-native aur all-cli; do
             run_clippy neotales-ospm-linux --features "$features"
           done
-          for features in brew macports-cli freebsd-ports pkgin; do
+          for features in brew macports-cli freebsd-pkg freebsd-ports pkgin; do
             run_clippy neotales-ospm-unix --features "$features"
           done
           for features in pacman rpm flatpak all-dynamic; do
@@ -136,7 +136,7 @@ jobs:
           for features in apt-cli apt-native pacman-native flatpak-native rpm-native aur all-cli; do
             run_test neotales-ospm-linux --features "$features"
           done
-          for features in brew macports-cli freebsd-ports pkgin; do
+          for features in brew macports-cli freebsd-pkg freebsd-ports pkgin; do
             run_test neotales-ospm-unix --features "$features"
           done
           for features in pacman rpm flatpak all-dynamic; do

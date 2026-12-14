@@ -40,7 +40,6 @@ pub mod yum_cli;
 pub mod zypper_cli;
 
 #[cfg(any(
-    feature = "apt-native",
     feature = "flatpak-native",
     feature = "pacman-native",
     feature = "rpm-native"
@@ -135,7 +134,6 @@ pub(crate) const CLI_TIMEOUT: std::time::Duration = std::time::Duration::from_se
     feature = "aur",
     feature = "dnf-cli",
     feature = "flatpak-cli",
-    feature = "pacman-cli",
     feature = "yum-cli",
     feature = "zypper-cli"
 ))]
@@ -173,10 +171,14 @@ pub(crate) fn bound_status(cmd: neotales_exec::Command) -> neotales_exec::Comman
 ))]
 pub(crate) fn validate_cli_flags(flags: &[String]) -> bool {
     flags.iter().all(|flag| {
-        !flag.trim().is_empty()
-            && flag == flag.trim()
+        !flag.is_empty()
             && flag.len() <= 512
-            && !flag.chars().any(|c| c == '\0' || c.is_control())
+            && flag.starts_with('-')
+            && flag != "-"
+            && flag != "--"
+            && !flag
+                .chars()
+                .any(|c| c == '\0' || c.is_control() || c.is_whitespace())
     })
 }
 
@@ -333,7 +335,6 @@ pub(crate) fn exec_err_to_io(err: neotales_exec::Error) -> std::io::Error {
 #[cfg(all(
     test,
     any(
-        feature = "apt-native",
         feature = "flatpak-native",
         feature = "pacman-native",
         feature = "rpm-native"
@@ -344,17 +345,23 @@ mod tests {
 
     #[test]
     fn validates_absolute_and_bare_soname_native_library_paths() {
-        for valid in [
-            "/usr/lib64/librpm.so.10",
-            "/usr/lib/libalpm.so.16",
-            "/usr/lib/x86_64-linux-gnu/libflatpak.so.0",
+        let mut valid = vec![
             "librpm.so.10",
             "libalpm.so.16",
             "libflatpak.so.0",
             "libfoo.so",
             "libstdc++.so.6",
             "libfoo-bar_baz.so.1.2",
-        ] {
+        ];
+        #[cfg(unix)]
+        valid.extend([
+            "/usr/lib64/librpm.so.10",
+            "/usr/lib/libalpm.so.16",
+            "/usr/lib/x86_64-linux-gnu/libflatpak.so.0",
+        ]);
+        #[cfg(windows)]
+        valid.extend([r"C:\Windows\System32\librpm.so.10"]);
+        for valid in valid {
             assert!(validate_native_library_path(valid), "{valid:?}");
         }
         for invalid in [
@@ -376,6 +383,43 @@ mod tests {
             "libfoo bar.so",
         ] {
             assert!(!validate_native_library_path(invalid), "{invalid:?}");
+        }
+    }
+}
+
+#[cfg(all(
+    test,
+    any(
+        feature = "apk-cli",
+        feature = "apt-cli",
+        feature = "aur",
+        feature = "dnf-cli",
+        feature = "flatpak-cli",
+        feature = "pacman-cli",
+        feature = "yum-cli",
+        feature = "zypper-cli"
+    )
+))]
+mod cli_flag_tests {
+    use super::validate_cli_flags;
+
+    #[test]
+    fn accepts_leading_dash_flags_without_whitespace_or_control_characters() {
+        let valid = ["--yes", "-f", "--no-install-recommends", "-y"];
+        let owned: Vec<String> = valid.iter().map(|flag| (*flag).to_owned()).collect();
+        assert!(validate_cli_flags(&owned));
+    }
+
+    #[test]
+    fn rejects_positional_bare_separator_and_whitespace_or_control_flags() {
+        for invalid in [
+            "foo", "-", "--", "", " --flag", "--flag ", "--fl ag", "--fl\tag", "--fl\nag",
+            "--fl\rag", "--fl\0ag",
+        ] {
+            assert!(
+                !validate_cli_flags(&[invalid.to_owned()]),
+                "accepted invalid flag {invalid:?}"
+            );
         }
     }
 }

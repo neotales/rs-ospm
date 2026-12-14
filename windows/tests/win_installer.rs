@@ -3,7 +3,7 @@
 #![cfg(feature = "installers-local")]
 use std::fs;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use neotales_ospm_windows::win_installer::{
     Error, ExitOutcome, InstallMode, InstallRequest, InstallScope, InstallerKind, PortableConfig,
@@ -13,6 +13,29 @@ use neotales_ospm_windows::win_installer::{
 use sha2::{Digest, Sha256};
 use zip::ZipWriter;
 use zip::write::SimpleFileOptions;
+
+/// A temporary directory whose path is canonicalized so ancestor checks pass
+/// on hosts where the system temp directory is reached through a symlink
+/// (for example `/var` -> `/private/var` on macOS).
+struct TestDir {
+    _inner: tempfile::TempDir,
+    path: PathBuf,
+}
+
+impl TestDir {
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+fn test_dir() -> TestDir {
+    let inner = tempfile::tempdir().unwrap();
+    let path = inner.path().canonicalize().unwrap();
+    TestDir {
+        _inner: inner,
+        path,
+    }
+}
 
 fn sha256_hex(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
@@ -46,7 +69,7 @@ fn detects_unambiguous_extensions_only() {
 
 #[test]
 fn plans_standard_and_portable_installers() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_dir();
     let abs_target = dir.path().join("install target");
     let msi_path = dir.path().join("tool.msi");
 
@@ -199,8 +222,30 @@ fn classifies_windows_installer_exit_codes() {
 }
 
 #[test]
+fn inno_restart_exit_code_8_cannot_be_overridden() {
+    for (success, reboot) in [
+        (vec![8], Vec::new()),
+        (Vec::new(), vec![8]),
+        (vec![8], vec![8]),
+    ] {
+        let result = classify_exit_code(InstallerKind::InnoSetup, 8, &success, &reboot, Vec::new());
+        assert!(
+            matches!(
+                result,
+                Err(Error::FatalInstallError {
+                    code: 8,
+                    detail,
+                    ..
+                }) if detail.contains("restart")
+            ),
+            "extra success={success:?} reboot={reboot:?} yielded {result:?}"
+        );
+    }
+}
+
+#[test]
 fn extracts_msix_and_squirrel_nupkg_portably_with_sha256_and_zip_slip_guards() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_dir();
     let installer = WinInstaller::offline();
 
     // 1. Valid MSIX archive extracts payload files and skips signature/blockmap metadata
@@ -287,7 +332,7 @@ fn extracts_msix_and_squirrel_nupkg_portably_with_sha256_and_zip_slip_guards() {
 fn executes_staged_installer_copy_and_classifies_inno_restart_code_as_error() {
     use std::os::unix::fs::PermissionsExt;
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_dir();
     let seen = dir.path().join("seen-path");
     let script = dir.path().join("inno-mock.exe");
     fs::write(
@@ -345,7 +390,7 @@ fn install_local_rejects_relative_paths_before_verification() {
 
 #[test]
 fn portable_extraction_rejects_empty_and_unsupported_layout_archives() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_dir();
     let installer = WinInstaller::offline();
 
     let empty = dir.path().join("empty.msix");
@@ -387,7 +432,7 @@ fn portable_extraction_rejects_empty_and_unsupported_layout_archives() {
 fn portable_extraction_rejects_symlink_directory_traversal() {
     use std::os::unix::fs::symlink;
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_dir();
     let outside = dir.path().join("outside");
     fs::create_dir_all(&outside).unwrap();
     let target = dir.path().join("target");
@@ -416,7 +461,7 @@ fn portable_extraction_rejects_symlink_directory_traversal() {
 
 #[test]
 fn powershell_plan_avoids_interpolation_and_portable_rejects_reserved_and_case_collisions() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_dir();
     let tricky_path = dir.path().join("app'; Calc #.msix");
     let plan = plan_install(&tricky_path, &InstallRequest::new(InstallerKind::Msix))
         .unwrap()
@@ -463,4 +508,38 @@ fn powershell_plan_avoids_interpolation_and_portable_rejects_reserved_and_case_c
         installer.install_local(&dup, &dup_sha, &req_dup),
         Err(Error::Zip(_))
     ));
+}
+
+#[cfg(unix)]
+#[test]
+fn portable_extraction_rejects_intermediate_symlink_destination_before_writing() {
+    use std::os::unix::fs::symlink;
+
+    let dir = test_dir();
+    let real = dir.path().join("real");
+    fs::create_dir_all(&real).unwrap();
+    let link = dir.path().join("symlink_dir");
+    symlink(&real, &link).unwrap();
+    let target = link.join("nested");
+
+    let archive = dir.path().join("payload.msix");
+    {
+        let f = fs::File::create(&archive).unwrap();
+        let mut zw = ZipWriter::new(f);
+        zw.start_file("bin/app.exe", SimpleFileOptions::default())
+            .unwrap();
+        zw.write_all(b"MZ-APP").unwrap();
+        zw.finish().unwrap();
+    }
+    let sha = sha256_hex(&fs::read(&archive).unwrap());
+    let req = InstallRequest::new(InstallerKind::Msix)
+        .with_mode(InstallMode::Portable(PortableConfig::new(&target)));
+    let installer = WinInstaller::offline();
+    let error = installer.install_local(&archive, &sha, &req).unwrap_err();
+    assert!(
+        matches!(error, Error::Zip(_)),
+        "expected symlink rejection, got {error:?}"
+    );
+    assert!(fs::read_dir(&real).unwrap().next().is_none());
+    assert!(!real.join("nested").exists());
 }

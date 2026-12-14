@@ -41,6 +41,12 @@ pub struct QueryOptions {
     /// Backends reject unknown keys with their unsupported-option error rather
     /// than silently ignoring them; a key valid for one provider or operation
     /// may be rejected by another.
+    ///
+    /// Keys implemented in this workspace are:
+    ///
+    /// - `limit` (`u32`): `npm` search accepts `1..=250`; `cargo` search
+    ///   accepts `1..=100`.
+    /// - `take` (`u32`): `dotnet` tool search accepts `1..=100`.
     pub extra: BTreeMap<String, Box<dyn std::any::Any + Send + Sync>>,
 }
 

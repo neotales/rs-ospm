@@ -489,11 +489,29 @@ pub struct SearchResult {
 }
 
 /// Options for [`Pnpm::search`].
+///
+/// Construct with [`SearchOptions::new`] and adjust fields or use the
+/// `with_*` builders. The struct is non-exhaustive so new search options can
+/// be added without breaking callers.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct SearchOptions {
     /// Maximum number of results. `None` uses pnpm's default. Zero is
     /// rejected by [`Pnpm::search`] with [`PnpmError::InvalidLimit`].
     pub limit: Option<u32>,
+}
+
+impl SearchOptions {
+    /// Creates default search options.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sets [`Self::limit`]. A value of zero is rejected when searching.
+    pub fn with_limit(mut self, limit: u32) -> Self {
+        self.limit = Some(limit);
+        self
+    }
 }
 
 /// A package name or version that cannot be passed to pnpm safely.

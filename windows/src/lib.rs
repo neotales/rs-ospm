@@ -28,7 +28,6 @@ pub(crate) const MAX_CLI_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
 
 #[cfg(any(
     feature = "chocolatey-cli",
-    feature = "installers-local",
     feature = "scoop-cli",
     feature = "winget-cli"
 ))]

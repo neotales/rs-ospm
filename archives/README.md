@@ -64,6 +64,7 @@ Verified offline archive/binary installation surface:
     ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
+    let dir = dir.canonicalize().unwrap();
     // SHA-256 of b"hello".
     let digest = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
     let request = BinaryInstallRequest::new(&dir, "hello.txt", digest);
@@ -113,7 +114,9 @@ Aqua recipe parsing is offline too:
 - Extracted file: 256 MiB default (`DEFAULT_FILE_LIMIT`).
 - Tar scan budget: 2 GiB default (`DEFAULT_SCAN_LIMIT`), covering skipped
   members, headers, padding, and metadata across executable and script scans.
-- ZIP metadata: at most 65,536 entries; duplicate names are rejected.
+- ZIP metadata: the `zip` parser bounds central-directory pre-allocation before
+  entries are parsed, this crate rejects more than 65,536 parsed entries, and
+  duplicate member names are rejected.
 - Tar metadata: 64 KiB default (`DEFAULT_METADATA_LIMIT`) per GNU long-name or
   long-link member; PAX extended headers and GNU sparse members are rejected.
 - XZ decoder memory: 128 MiB; regex selection patterns: 64 KiB of NFA/DFA.
@@ -127,7 +130,7 @@ Aqua recipe parsing is offline too:
 
 ## Features ⚙️
 
-- `release`: deterministic OS/arch/libc release asset matching
+- `release`: deterministic OS/arch release asset matching
 - `archive`: verified HTTPS fetch, bounded zip / tar / gzip / xz / bzip2 extraction, and verified raw HTTPS binary installation
 - `github`: GitHub release API client and asset downloader
 - `gitlab`: GitLab release API client and asset downloader

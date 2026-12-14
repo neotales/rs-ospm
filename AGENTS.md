@@ -32,7 +32,7 @@ the package) whenever it could otherwise pick one.
   the other publishable crates are MIT. Keep the boundary intact.
 - `.github/scripts/*.vts` and `tools/*.vts` are VaelJS scripts, run with the
   pinned `vjs` installed by `.github/actions/setup-vjs`.
-- `tools/package-preflight` packages each crate, extracts the tarball, and tests
+- `vjs tools/package-preflight.vts` packages each crate, extracts the tarball, and tests
   the extracted artifact with workspace siblings patched to the extracted copies.
 
 ## Toolchain and lints
