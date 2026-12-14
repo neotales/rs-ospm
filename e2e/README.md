@@ -29,7 +29,8 @@ Both checks require the exact value `1`:
   says so instead of pretending to pass.
 - `NEOTALES_OSPM_HOST_E2E=1` runs read-only host checks in `host_runners` on
   GitHub Actions `windows-latest` (`choco`, `winget`, and the `winget-native`
-  COM connection probe) and `macos-latest` (`port`).
+  COM connection probe) and `macos-latest` (mandatory preinstalled `brew`, plus
+  opt-in `NEOTALES_OSPM_MACPORTS_E2E=1` for `port version` / MacPorts).
 
 The Linux CI check lane runs the container suites after the generic workspace
 test on non-PR builds; Windows/macOS lanes run `--test host_runners`. CI passes
@@ -129,9 +130,13 @@ the backend itself only sees the wrapper executable.
 Gated behind `NEOTALES_OSPM_HOST_E2E=1`:
 
 - On Windows: probes `WingetNative::connect()` (reporting the runtime class name
-  or an unavailable COM server), and when installed queries `choco list`/`search`
-  and `winget list` without mutating the runner.
-- On macOS: queries `port list` when MacPorts is installed.
+  or an unavailable COM server), requires `choco` and `winget` on the runner,
+  and queries `choco list`/`search` and `winget list` without mutating the
+  runner.
+- On macOS: requires the preinstalled `brew` and queries `Brew::installed()`
+  without mutating the runner. When `NEOTALES_OSPM_MACPORTS_E2E=1` is set or
+  `port version` succeeds, requires `port version` and queries `port installed`
+  (MacPorts) without mutating the runner.
 - A platform-independent probe test keeps the target compiling everywhere.
 
 ### `tests/common/mod.rs`

@@ -26,7 +26,7 @@ tempfile = { workspace = true }
 
 [dev-dependencies]
 neotales-ospm-core = { workspace = true }
-neotales-ospm-unix = { workspace = true, features = ["macports-cli"] }
+neotales-ospm-unix = { workspace = true, features = ["brew", "macports-cli"] }
 neotales-ospm-windows = { workspace = true, features = ["chocolatey-cli", "winget-cli", "winget-native"] }
 
 [lints]

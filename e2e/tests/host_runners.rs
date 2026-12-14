@@ -17,9 +17,9 @@ fn enabled(test_name: &str) -> bool {
     }
 }
 
-fn command_exists(program: &str) -> bool {
+fn command_succeeds(program: &str, args: &[&str]) -> bool {
     Command::new(program)
-        .arg("--version")
+        .args(args)
         .output()
         .is_ok_and(|o| o.status.success())
 }
@@ -48,7 +48,7 @@ fn windows_runner_chocolatey_and_winget_readonly() {
     }
 
     assert!(
-        command_exists("choco"),
+        command_succeeds("choco", &["--version"]),
         "{OPT_IN}=1 requires the `choco` host runner tool on Windows"
     );
     let choco = Chocolatey::new();
@@ -64,7 +64,7 @@ fn windows_runner_chocolatey_and_winget_readonly() {
         .expect("choco search 7zip");
 
     assert!(
-        command_exists("winget"),
+        command_succeeds("winget", &["--version"]),
         "{OPT_IN}=1 requires the `winget` host runner tool on Windows"
     );
     let winget = Winget::new()
@@ -81,26 +81,37 @@ fn windows_runner_chocolatey_and_winget_readonly() {
 
 #[cfg(target_os = "macos")]
 #[test]
-fn macos_runner_optional_tools_readonly() {
-    if !enabled("macos_runner_optional_tools_readonly") {
+fn macos_runner_tools_readonly() {
+    if !enabled("macos_runner_tools_readonly") {
         return;
     }
 
     use neotales_ospm_core::{List, QueryOptions};
+    use neotales_ospm_unix::brew::Brew;
     use neotales_ospm_unix::macports_cli::MacPorts;
 
     assert!(
-        command_exists("port"),
-        "{OPT_IN}=1 requires the `port` (MacPorts) host runner tool on macOS"
+        command_succeeds("brew", &["--version"]),
+        "{OPT_IN}=1 requires the preinstalled `brew` host runner tool on macOS"
     );
-    let port = MacPorts::new();
-    let _ = port
-        .list("", &QueryOptions::default())
-        .expect("port installed");
+    let brew = Brew::new();
+    let _ = brew.installed().expect("brew installed");
+
+    let macports_opt_in = std::env::var("NEOTALES_OSPM_MACPORTS_E2E").as_deref() == Ok("1");
+    if macports_opt_in || command_succeeds("port", &["version"]) {
+        assert!(
+            command_succeeds("port", &["version"]),
+            "NEOTALES_OSPM_MACPORTS_E2E=1 requires the `port` (MacPorts) host runner tool on macOS"
+        );
+        let port = MacPorts::new();
+        let _ = port
+            .list("", &QueryOptions::default())
+            .expect("port installed");
+    }
 }
 
 #[test]
 fn host_runner_probe_compiles_on_all_platforms() {
     let _ = enabled("host_runner_probe_compiles_on_all_platforms");
-    let _ = command_exists("definitely-not-installed-vaelget-probe");
+    let _ = command_succeeds("definitely-not-installed-vaelget-probe", &["--version"]);
 }

@@ -37,8 +37,10 @@ impl FakeBin {
         let script = format!(
             "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$0.args\"\ncat \"$0.stdout\"\ncat \"$0.stderr\" >&2\nexit {code}\n"
         );
-        fs::write(&exe, script).unwrap();
-        fs::set_permissions(&exe, fs::Permissions::from_mode(0o700)).unwrap();
+        let staged = dir.join("pkg.staged");
+        fs::write(&staged, script).unwrap();
+        fs::set_permissions(&staged, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::rename(&staged, &exe).unwrap();
         fs::write(dir.join("pkg.stdout"), stdout).unwrap();
         fs::write(dir.join("pkg.stderr"), stderr).unwrap();
         Self { dir, exe }
@@ -170,8 +172,7 @@ fn freebsd_pkg_query_list_is_installed_search_and_filters() {
 
     let search_fake = FakeBin::new(
         "ripgrep-14.1.0\n\
-         ripgrep-all-0.10.6\n\
-         py311-pip-24.0\n",
+         ripgrep-all-0.10.6\n",
         "",
         0,
     );
@@ -191,7 +192,9 @@ fn freebsd_pkg_query_list_is_installed_search_and_filters() {
     assert_eq!(versioned.len(), 1);
     assert_eq!(versioned[0].name, "ripgrep-all");
 
-    let python_hits = retry(|| searcher.search("py311", &QueryOptions::default())).unwrap();
+    let python_fake = FakeBin::new("py311-pip-24.0\n", "", 0);
+    let python_searcher = FreebsdPkg::with_executable(python_fake.path());
+    let python_hits = retry(|| python_searcher.search("py311", &QueryOptions::default())).unwrap();
     assert_eq!(python_hits.len(), 1);
     assert_eq!(python_hits[0].name, "py311-pip");
     assert_eq!(python_hits[0].version, "24.0");
@@ -230,6 +233,17 @@ fn freebsd_pkg_search_empty_success_and_nonzero_failure_are_distinct() {
         vec!["search", "-i", "-q", "-S", "name", "--", "nothing-matches"]
     );
 
+    // Upstream `pkg search` exits 1 with empty stdout and stderr on no match.
+    let no_match_fake = FakeBin::new("", "", 1);
+    let no_match_pkg = FreebsdPkg::with_executable(no_match_fake.path());
+    let no_hits =
+        retry(|| no_match_pkg.search("nothing-matches", &QueryOptions::default())).unwrap();
+    assert!(no_hits.is_empty());
+    assert_eq!(
+        no_match_fake.args(),
+        vec!["search", "-i", "-q", "-S", "name", "--", "nothing-matches"]
+    );
+
     let failing = FakeBin::new("", "repository catalog unavailable\n", 1);
     let failing_pkg = FreebsdPkg::with_executable(failing.path());
     let error = retry(|| failing_pkg.search("ripgrep", &QueryOptions::default())).unwrap_err();
@@ -239,6 +253,49 @@ fn freebsd_pkg_search_empty_success_and_nonzero_failure_are_distinct() {
                 String::from_utf8_lossy(&stderr).contains("catalog unavailable"),
                 "unexpected stderr: {stderr:?}"
             );
+        }
+        other => panic!("expected CommandFailed, got {other:?}"),
+    }
+}
+
+#[test]
+fn freebsd_pkg_search_preserves_regex_matches() {
+    let regex_fake = FakeBin::new("ripgrep-14.1.1\n", "", 0);
+    let regex_pkg = FreebsdPkg::with_executable(regex_fake.path());
+    let hits = retry(|| regex_pkg.search("ripgr.p", &QueryOptions::default())).unwrap();
+    assert_eq!(
+        regex_fake.args(),
+        vec!["search", "-i", "-q", "-S", "name", "--", "ripgr.p"]
+    );
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].name, "ripgrep");
+    assert_eq!(hits[0].version, "14.1.1");
+}
+
+#[test]
+fn freebsd_pkg_search_operational_failures_are_errors() {
+    // Exit 1 with stderr is an operational failure, not a no-match result.
+    let stderr_fail = FakeBin::new("", "pkg: Repository FreeBSD cannot be opened\n", 1);
+    let stderr_pkg = FreebsdPkg::with_executable(stderr_fail.path());
+    let error = retry(|| stderr_pkg.search("ripgrep", &QueryOptions::default())).unwrap_err();
+    match error {
+        FreebsdPkgError::CommandFailed { status, stderr } => {
+            assert_eq!(status.code(), Some(1));
+            assert!(
+                String::from_utf8_lossy(&stderr).contains("Repository FreeBSD cannot be opened"),
+                "unexpected stderr: {stderr:?}"
+            );
+        }
+        other => panic!("expected CommandFailed, got {other:?}"),
+    }
+
+    // Exit code other than 1 with empty stderr is still an operational failure.
+    let code_fail = FakeBin::new("", "", 70);
+    let code_pkg = FreebsdPkg::with_executable(code_fail.path());
+    let error = retry(|| code_pkg.search("ripgrep", &QueryOptions::default())).unwrap_err();
+    match error {
+        FreebsdPkgError::CommandFailed { status, .. } => {
+            assert_eq!(status.code(), Some(70));
         }
         other => panic!("expected CommandFailed, got {other:?}"),
     }
@@ -334,8 +391,10 @@ fn freebsd_pkg_rejects_unsafe_inputs_and_redacts_stderr() {
 #[test]
 fn freebsd_pkg_timeout_bounds_execution() {
     let fake = FakeBin::new("", "", 0);
-    fs::write(fake.path(), "#!/bin/sh\nsleep 2\n").unwrap();
-    fs::set_permissions(fake.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let staged = fake.dir.join("pkg-timeout.staged");
+    fs::write(&staged, "#!/bin/sh\nsleep 2\n").unwrap();
+    fs::set_permissions(&staged, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::rename(&staged, fake.path()).unwrap();
     let pkg = FreebsdPkg::with_executable(fake.path()).with_timeout(Duration::from_millis(150));
     let name = PackageName::new("ripgrep").unwrap();
     match pkg.install(&name) {

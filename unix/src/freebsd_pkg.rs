@@ -332,12 +332,16 @@ impl Search for FreebsdPkg {
     /// The command is `pkg search [-r <repo>] -i -q -S name -- <pattern>`:
     /// `-i` is case-insensitive matching, `-q` prints one `<name>-<version>`
     /// line per match, and `-S name` restricts matching to package names.
+    /// `pkg search` matches `<pattern>` as a regular expression, so results
+    /// returned by upstream are preserved verbatim (no extra literal filter).
     /// Options supplied in `QueryOptions::flags` (such as `-r <repo>`)
     /// strictly precede `--` and the pattern. Each output line is split with
     /// `rsplit_once('-')` because FreeBSD `PKGNAME` versions never contain a
-    /// hyphen while names such as `py311-pip` may. Exit status 0 with empty
-    /// stdout is a clean empty result; a non-zero status is an error. Live
-    /// verification on a FreeBSD host is deferred to a BSD runner.
+    /// hyphen while names such as `py311-pip` may. Upstream exits with status
+    /// 1 and empty stdout/stderr when no package matches; that is a clean
+    /// empty result. Exit status 0 with empty stdout is also empty. Any other
+    /// non-zero status is an operational error. Live verification on a FreeBSD
+    /// host is deferred to a BSD runner.
     fn search(&self, query: &str, options: &QueryOptions) -> Result<Vec<Package>, Self::Error> {
         reject_query_extra(options)?;
         validate_query(query, false)?;
@@ -351,12 +355,18 @@ impl Search for FreebsdPkg {
                 .arg(query)
                 .env("LC_ALL", "C"),
         )?;
-        let stdout = check_capture(output)?;
-        Ok(parse_search_rows(
-            &stdout,
-            query,
-            options.version.as_deref(),
-        ))
+        if output.status.success() {
+            let stdout =
+                String::from_utf8(output.stdout).map_err(|_| FreebsdPkgError::InvalidOutput)?;
+            return Ok(parse_search_rows(&stdout, options.version.as_deref()));
+        }
+        if output.status.code() == Some(1) && output.stdout.is_empty() && output.stderr.is_empty() {
+            return Ok(Vec::new());
+        }
+        Err(FreebsdPkgError::CommandFailed {
+            status: output.status,
+            stderr: sanitize_stderr(&output.stderr),
+        })
     }
 }
 
@@ -501,8 +511,7 @@ fn parse_query_rows(
     parse_rows(stdout, query, wanted_ver, false)
 }
 
-fn parse_search_rows(stdout: &str, query: &str, wanted_ver: Option<&str>) -> Vec<Package> {
-    let q_lower = query.trim().to_ascii_lowercase();
+fn parse_search_rows(stdout: &str, wanted_ver: Option<&str>) -> Vec<Package> {
     let mut packages = Vec::new();
     for line in stdout.lines() {
         let trimmed = line.trim();
@@ -513,9 +522,6 @@ fn parse_search_rows(stdout: &str, query: &str, wanted_ver: Option<&str>) -> Vec
             continue;
         };
         if name.is_empty() || version.is_empty() {
-            continue;
-        }
-        if !q_lower.is_empty() && !name.to_ascii_lowercase().contains(&q_lower) {
             continue;
         }
         if wanted_ver.is_some_and(|wanted| wanted != version) {
